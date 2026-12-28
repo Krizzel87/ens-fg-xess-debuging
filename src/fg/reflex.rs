@@ -57,9 +57,10 @@ pub(super) fn new_swapchain() {
     REAPPLY.store(true, SeqCst);
 }
 
-/// The driver must not see this swap-chain handle (FidelityFX's, or one already destroyed).
+/// The driver must not see this swap-chain handle (FidelityFX's, the XeSS FG bridge's, or one
+/// already destroyed).
 fn foreign(sc: u64) -> bool {
-    catch_unwind(|| fsr::owns(sc) || is_dead(sc)).unwrap_or(false)
+    crate::xefg::owns(sc) || catch_unwind(|| fsr::owns(sc) || is_dead(sc)).unwrap_or(false)
 }
 
 pub fn wrap(name: &str, r: usize) -> Option<usize> {

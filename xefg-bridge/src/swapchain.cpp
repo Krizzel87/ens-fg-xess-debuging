@@ -80,6 +80,7 @@ struct Slot {
 struct Swap {
     HWND hwnd{};
     uint32_t width{}, height{}, layers{1};
+    LONG clientW{}, clientH{};  // window size when the game made this swap-chain
     VkFormat format{};
     UINT interval{1};
     bool retired{};
@@ -104,7 +105,7 @@ struct State {
     std::map<VkSurfaceKHR, HWND> surfaces;
     std::map<VkQueue, uint32_t> queues;
     VkQueue lastPresentQueue{};
-    uint64_t nextHandle{0xE5F0000000000001ull};
+    uint64_t nextHandle{0xE5F0000000000001ull};  // the top 16 bits are HANDLE_TAG in ens-fg's xefg.rs
     uint64_t presented{};
     bool fgFailed{};   // XeFG ging nicht: bis zum Ende ohne
     bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
@@ -457,6 +458,11 @@ VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchain
             sw->height = ci->imageExtent.height;
             sw->layers = ci->imageArrayLayers;
             sw->format = ci->imageFormat;
+            RECT client{};
+            if (GetClientRect(sw->hwnd, &client)) {
+                sw->clientW = client.right;
+                sw->clientH = client.bottom;
+            }
             sw->interval = (ci->presentMode == VK_PRESENT_MODE_FIFO_KHR ||
                             ci->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 1 : 0;
             const uint32_t count = std::min(std::max(ci->minImageCount, 3u), kMaxImages);
@@ -822,8 +828,11 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             if (sw->retired || !s.presenter || i >= sw->slots.size())
                 result = VK_ERROR_OUT_OF_DATE_KHR;
             else if (GetClientRect(sw->hwnd, &rc) && rc.right > 0 && rc.bottom > 0 &&
-                     (static_cast<uint32_t>(rc.right) != sw->width || static_cast<uint32_t>(rc.bottom) != sw->height))
-                result = VK_ERROR_OUT_OF_DATE_KHR;  // Fenstergroesse geaendert: Spiel baut neu
+                     (rc.right != sw->clientW || rc.bottom != sw->clientH))
+                // The window changed since: the game makes a new swap-chain. Not compared with the
+                // image size: in fullscreen below the screen's resolution the two always differ
+                // (DXGI scales the image), and the game would rebuild every frame.
+                result = VK_ERROR_OUT_OF_DATE_KHR;
 
             auto family = s.queues.find(queue);
             EnsxFrame frame{};

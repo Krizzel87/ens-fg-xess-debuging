@@ -75,6 +75,16 @@ pub fn owns_output() -> bool {
     state() > 0
 }
 
+/// The bridge numbers its swap-chains itself from here (nextHandle in swapchain.cpp). A driver's
+/// handles are small numbers or user-space addresses (below 2^47), so they never look like this.
+const HANDLE_TAG: u64 = 0xE5F0;
+
+/// A swap-chain of the bridge, alive or not: the driver does not know it. Passing it on (the
+/// game's own Reflex, VK_NV_low_latency2) would make the driver follow a made-up handle.
+pub fn owns(sc: u64) -> bool {
+    sc >> 48 == HANDLE_TAG
+}
+
 /// XeSS FG can be switched on (the XeFG swap-chain exists).
 pub fn available() -> bool {
     state() == 2

@@ -1273,12 +1273,12 @@ pub(crate) fn xefg_hotkey() {
     WAS_DOWN.store(down, Relaxed);
 }
 
-/// The newest upscaler inputs with a camera; older ones are dropped.
+/// This frame's upscaler inputs: the first (main) view, the rest is dropped, as in `pre_present`.
 pub(crate) fn xefg_take_inputs() -> Option<Inputs> {
     let mut q = QUEUE.lock().ok()?;
-    let last = q.iter().rev().find(|i| i.cam.is_some()).copied();
+    let first = q.pop_front();
     q.clear();
-    last
+    first
 }
 
 /// (format, width, height, usage) of a render target the game created.

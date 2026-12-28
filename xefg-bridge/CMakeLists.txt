@@ -7,6 +7,8 @@ endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# The C++ runtime goes into the DLL: players need no Visual C++ redistributable
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Nur die Header: NICHT gegen vulkan-1.lib linken. Im Spielordner ist
 # vulkan-1.dll der ens-fg-Proxy; alle Vulkan-Funktionen kommen vom Aufrufer.
@@ -27,4 +29,13 @@ target_compile_definitions(ensxefg_bridge PRIVATE
 target_link_libraries(ensxefg_bridge PUBLIC Vulkan::Headers PRIVATE d3d12 dxgi)
 if(MSVC)
   target_compile_options(ensxefg_bridge PRIVATE /W4 /permissive-)
+endif()
+
+# Runs the bridge in its own window, without the game (test/present_test.cpp). Not shipped.
+option(ENSXEFG_TEST "build present_test.exe" OFF)
+if(ENSXEFG_TEST)
+  add_executable(present_test test/present_test.cpp)
+  target_compile_definitions(present_test PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(present_test PRIVATE Vulkan::Headers user32)
+  target_include_directories(present_test PRIVATE include)
 endif()
