@@ -1063,7 +1063,6 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
     log(&format!("vkCreateDevice -> {r}"));
     if r == 0 {
         let _ = catch_unwind(arm_guard_clear);
-        let _ = catch_unwind(xefg::probe);
         let dev = safe_read_u64(out as usize).unwrap_or(0) as usize;
         let _ = catch_unwind(|| xefg::device_created(pd, dev));
     }

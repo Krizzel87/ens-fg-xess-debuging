@@ -55,10 +55,12 @@ pub struct FgCfg {
     pub hud_tags: bool,
     /// hidden test switch (camera::test_disturb)
     pub test_pause: bool,
+    /// hidden test switch: every this many frames another frame generation is selected (0 = never)
+    pub test_cycle: u32,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0 })
 }
 pub fn test_pause() -> bool {
     cfg().test_pause
@@ -97,6 +99,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         overlay_hotkey: key("overlay_hotkey", 0x78),
         hud_tags: b("fg_hud_tags", true),
         test_pause: b("fg_test_pause", false),
+        test_cycle: get("fg_test_cycle").and_then(|v| v.parse().ok()).unwrap_or(0),
     }
 }
 
@@ -370,7 +373,6 @@ struct Frame {
     evals_this_frame: u32,
     eval_streak: u32,
     /// backend the hotkey toggles back to (1 = DLSS, 2 = FSR)
-    last_backend: u32,
     /// generated frames currently set in Streamline (0 = off)
     cur_frames: u32,
     /// DLSS-G is only paused (a menu): Streamline still holds its resources
@@ -386,8 +388,6 @@ struct Frame {
     seen_backend: u32,
     caps_done: bool,
     resume_wait: u32,
-    key_was_down: bool,
-    okey_was_down: bool,
     prev_cam: Option<Cam>,
     delayed_cam: Option<Cam>,
     /// camera of the last frame with usable inputs, DLSS and FSR (for camera cuts)
@@ -429,7 +429,7 @@ fn with_frame<R>(f: impl FnOnce(&mut Frame, &Sl) -> R) -> Option<R> {
     if SL_DOWN.load(SeqCst) {
         return None;
     }
-    let fr = g.get_or_insert_with(|| Frame { last_backend: cfg().start_backend.max(1), ..Default::default() });
+    let fr = g.get_or_insert_with(Frame::default);
     if fr.dead {
         return None;
     }
@@ -679,7 +679,7 @@ pub static CAP_SUPPORTED: AtomicU32 = AtomicU32::new(0);
 pub static CAP_MAX_MULT: AtomicU32 = AtomicU32::new(0);
 /// DLSS FG multiplier the user asked for (menu / ini): 2..6 (0 = not set yet: ini value)
 pub static REQUESTED_MULT: AtomicU32 = AtomicU32::new(0);
-/// frame generation the user asked for: 0 = off, 1 = DLSS FG, 2 = FSR FG (u32::MAX = ini value)
+/// frame generation the user asked for, see BACKEND_NAMES (u32::MAX = ini value)
 pub static REQUESTED_BACKEND: AtomicU32 = AtomicU32::new(u32::MAX);
 
 #[repr(C)]
@@ -690,6 +690,9 @@ struct AdapterInfo {
     vk_physical_device: usize,
 }
 const G_ADAPTER: StructType = StructType { d1: 0x0677315f, d2: 0xa746, d3: 0x4492, d4: [0x9f, 0x42, 0xcb, 0x61, 0x42, 0xc9, 0xc3, 0xd4] };
+
+/// query_caps ran before Streamline had a swap-chain.
+static CAPS_EARLY: AtomicBool = AtomicBool::new(false);
 
 fn query_caps(s: &Sl) {
     let m = SL_MODULE.load(SeqCst) as HMODULE;
@@ -800,25 +803,88 @@ pub fn requested_backend() -> u32 {
 }
 /// DLSS FG is possible on this GPU / FSR FG is possible in this session.
 pub fn dlss_available() -> bool {
-    enabled() && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked() && !crate::xefg::owns_output()
+    enabled() && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked()
 }
 pub fn fsr_available() -> bool {
-    enabled() && cfg().fsr && fsr::available() && !crate::xefg::owns_output()
+    enabled() && cfg().fsr && fsr::available()
 }
 /// The requested backend if this GPU / session can do it, otherwise 0 (off).
 pub fn effective_backend() -> u32 {
     match requested_backend() {
-        1 if dlss_available() => 1,
-        2 if fsr_available() => 2,
-        XESS if xess_available() => XESS,
+        b if offered(b) => b,
         _ => 0,
+    }
+}
+/// Can this backend be selected now?
+fn offered(b: u32) -> bool {
+    match b {
+        1 => dlss_available(),
+        2 => fsr_available(),
+        XESS => xess_available(),
+        _ => false,
     }
 }
 /// Set the requested backend (see BACKEND_NAMES) and remember it in the ini.
 pub fn request_backend(b: u32) {
     let b = b.min(XESS);
+    if b != 0 {
+        LAST_BACKEND.store(b, Relaxed);
+    }
     if REQUESTED_BACKEND.swap(b, SeqCst) != b {
         set_ini("fg_backend", &b.to_string(), "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)");
+    }
+}
+/// The frame generation used last (0 = none in this session): what fg_hotkey switches back on.
+static LAST_BACKEND: AtomicU32 = AtomicU32::new(0);
+/// fg_hotkey (F10): frame generation off / on; overlay_hotkey (F9). Once per frame, whoever
+/// shows the picture. Edge-triggered, only while the game window has focus.
+fn hotkeys() {
+    static WAS_DOWN: AtomicBool = AtomicBool::new(false);
+    overlay_hotkey();
+    test_cycle();
+    let down = hotkey_down(cfg().hotkey);
+    if !down || WAS_DOWN.swap(down, Relaxed) || !foreground_is_ours() {
+        WAS_DOWN.store(down, Relaxed);
+        return;
+    }
+    let cur = effective_backend();
+    if cur != 0 {
+        LAST_BACKEND.store(cur, Relaxed);
+        request_backend(0);
+        log("FG: hotkey -> off");
+        return;
+    }
+    // back to the last one used, else whatever this GPU can do (DLSS first)
+    let last = match LAST_BACKEND.load(Relaxed) {
+        0 => cfg().start_backend,
+        b => b,
+    };
+    match [last, 1, 2, XESS].into_iter().find(|b| offered(*b)) {
+        None => log("FG: hotkey ignored: no frame generation available on this graphics card / session"),
+        Some(1) if crate::game::game_vsync() == Some(true) => {
+            log("FG: hotkey ignored: VSync is on in the game settings (turn it off, or pick DLSS FG in the menu, which does that)")
+        }
+        Some(b) => {
+            request_backend(b);
+            log(&format!("FG: hotkey -> {}", BACKEND_NAMES[b as usize]));
+        }
+    }
+}
+/// `fg_test_cycle=N` (hidden, not in the ini): every N frames the next frame generation, in an
+/// order that goes through each change from one to another once. The ini keeps the user's choice.
+fn test_cycle() {
+    const ORDER: [u32; 12] = [1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3, 0];
+    static N: AtomicU32 = AtomicU32::new(0);
+    let every = cfg().test_cycle;
+    if every == 0 {
+        return;
+    }
+    let n = N.fetch_add(1, Relaxed) + 1;
+    if n % every == 0 {
+        crate::xefg::want_probe();
+        let b = ORDER[(n / every - 1) as usize % ORDER.len()];
+        log(&format!("TEST: {} -> {} (frame {n}, offered: {})", BACKEND_NAMES[effective_backend() as usize], BACKEND_NAMES[b as usize], b == 0 || offered(b)));
+        REQUESTED_BACKEND.store(b, SeqCst);
     }
 }
 /// DLSS FG multiplier asked for (2..6).
@@ -1010,35 +1076,12 @@ fn pre_present() {
             null_hud_tags(fr, s);
         }
         marker(fr, s, PCL_RENDER_END);
-        // hotkey (edge), only while the game window has focus
-        if !fr.caps_done {
+        // again if the first answer came while XeSS FG had the window (Streamline had no swap-chain)
+        if !fr.caps_done || CAPS_EARLY.swap(false, SeqCst) {
             fr.caps_done = true;
             query_caps(s);
         }
-        let down = hotkey_down(cfg().hotkey);
-        if down && !fr.key_was_down && foreground_is_ours() {
-            let cur = effective_backend();
-            if cur != 0 {
-                fr.last_backend = cur;
-                request_backend(0);
-                log("FG: hotkey -> off");
-            } else {
-                // back to the last one used, else whatever this GPU can do (DLSS first)
-                let next = [fr.last_backend, 1, 2].into_iter().find(|b| (*b == 1 && dlss_available()) || (*b == 2 && fsr_available()));
-                match next {
-                    None => log("FG: hotkey ignored: no frame generation available on this graphics card / session"),
-                    Some(1) if crate::game::game_vsync() == Some(true) => {
-                        log("FG: hotkey ignored: VSync is on in the game settings (turn it off, or pick DLSS FG in the menu, which does that)")
-                    }
-                    Some(b) => {
-                        request_backend(b);
-                        log(&format!("FG: hotkey -> {}", if b == 1 { "DLSS FG" } else { "FSR FG" }));
-                    }
-                }
-            }
-        }
-        fr.key_was_down = down;
-        overlay_hotkey(&mut fr.okey_was_down);
+        hotkeys();
         // Streamline's count resets on every query: asked once per frame for all who need it
         let checking = fr.cur_frames > 0 && mfg::checking();
         let presented = if fr.cur_frames > 0 && (checking || overlay::visible()) { frames_presented(s) } else { None };
@@ -1245,16 +1288,16 @@ fn transpose(m: &M) -> M {
 }
 
 /// overlay_hotkey (F9): FPS overlay off / on. Once per frame.
-fn overlay_hotkey(was_down: &mut bool) {
+fn overlay_hotkey() {
+    static WAS_DOWN: AtomicBool = AtomicBool::new(false);
     let down = hotkey_down(cfg().overlay_hotkey);
-    if down && !*was_down && foreground_is_ours() {
+    if !WAS_DOWN.swap(down, Relaxed) && down && foreground_is_ours() {
         let on = !overlay::visible();
         overlay::init(on);
         overlay::reset();
         set_ini("overlay", if on { "1" } else { "0" }, "# FPS overlay (game fps / shown fps), toggled with overlay_hotkey");
         log(&format!("OVERLAY: {}", if on { "on" } else { "off" }));
     }
-    *was_down = down;
 }
 
 // ------------------------------------------------------------------ for XeSS FG (xefg.rs)
@@ -1283,23 +1326,64 @@ pub(crate) fn xefg_end_frame(shown: u32) {
     if overlay::visible() {
         overlay::on_frame(Some(shown));
     }
+    let _ = catch_unwind(diag::list_mods_later);
     hud::on_present();
+    let _ = catch_unwind(crate::patch::watch);
 }
 
-/// fg_hotkey (F10): XeSS FG off / on; overlay_hotkey (F9).
-pub(crate) fn xefg_hotkey() {
-    static OVERLAY_KEY: Mutex<bool> = Mutex::new(false);
-    if let Ok(mut was_down) = OVERLAY_KEY.lock() {
-        overlay_hotkey(&mut was_down);
+/// What `pre_present` does besides frame generation, for a frame shown by the bridge.
+pub(crate) fn xefg_begin_frame() {
+    with_frame(|fr, s| {
+        if !fr.caps_done {
+            fr.caps_done = true;
+            query_caps(s);
+            CAPS_EARLY.store(true, SeqCst);
+        }
+    });
+    hotkeys();
+}
+
+/// The bridge asks for each new swap-chain: through XeSS FG?
+pub(crate) fn xefg_wanted() -> bool {
+    wanted_output() == Output::XeFG
+}
+
+/// ... and at each acquire while it has the window: does the game have to make a new one?
+pub(crate) fn xefg_leave() -> bool {
+    switch_wanted()
+}
+
+/// XeSS FG takes the window: DXGI refuses one that still has a Vulkan swap-chain, so every one
+/// goes, with DLSS-G and FidelityFX. The game is re-creating its swap-chain (`old` = the one it
+/// names); its own later destroy of an old one does nothing (DEAD).
+pub(crate) fn xefg_release_window(dev: usize, old: u64, alloc: *const c_void) {
+    log_swapchain_state(&format!("backend switch towards XeSS FG: before; game's create names oldSwapchain {old:#x}"));
+    with_frame(|fr, _| {
+        if fr.cur_frames > 0 || fr.kept {
+            set_mode_raw(fr, 0, false);
+        }
+        fr.resume_wait = 30;
+        fr.status_wait = None;
+    });
+    // FidelityFX's threads submit and present until it is torn down: before the wait below
+    fsr::teardown(dev, "switch to XeSS FG");
+    if let Some(v) = gpu::Vk::get() {
+        gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
     }
-    static WAS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let down = hotkey_down(cfg().hotkey);
-    if down && !WAS_DOWN.load(Relaxed) && foreground_is_ours() && xess_available() {
-        let next = if effective_backend() == XESS { 0 } else { XESS };
-        request_backend(next);
-        log(&format!("FG: hotkey -> {}", BACKEND_NAMES[next as usize]));
+    release_dlssg("switch to XeSS FG");
+    fsr::flush_retired("switch to XeSS FG");
+    flush_deferred("switch to XeSS FG");
+    destroy_leftovers(dev, alloc, "switch to XeSS FG");
+    if old != 0 && !is_dead(old) {
+        // FidelityFX's, destroyed above
+        if let Ok(mut g) = DEAD.lock() {
+            g.push(old);
+        }
     }
-    WAS_DOWN.store(down, Relaxed);
+    let n = realsc::destroy_orphans(&[], "switch to XeSS FG");
+    if n > 0 {
+        log(&format!("FG: switch to XeSS FG: {n} orphaned real swap-chain(s) destroyed"));
+    }
 }
 
 /// This frame's upscaler inputs: the first (main) view, the rest is dropped, as in `pre_present`.
@@ -1660,6 +1744,33 @@ fn sl_destroy_sc(dev: usize, h: u64, alloc: *const c_void) -> bool {
 /// acquires to wait before asking the game for another swap-chain re-creation
 static SWITCH_COOLDOWN: AtomicU32 = AtomicU32::new(0);
 
+/// Who shows the game's frames in its window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Output {
+    Streamline,
+    FidelityFX,
+    /// Direct3D 12 with Intel's swap-chain (ensxefg_bridge.dll)
+    XeFG,
+}
+fn output() -> Output {
+    if crate::xefg::owns_output() {
+        Output::XeFG
+    } else if fsr::active() {
+        Output::FidelityFX
+    } else {
+        Output::Streamline
+    }
+}
+/// The one the selected frame generation needs. Off keeps whatever there is.
+fn wanted_output() -> Output {
+    match effective_backend() {
+        XESS => Output::XeFG,
+        0 if crate::xefg::owns_output() => Output::XeFG,
+        b if fsr::want_chain(b) => Output::FidelityFX,
+        _ => Output::Streamline,
+    }
+}
+
 /// Does the current swap-chain belong to the wrong backend? Then the game is asked (once) to
 /// re-create it, and vkCreateSwapchainKHR makes it with the right one.
 fn switch_wanted() -> bool {
@@ -1668,10 +1779,10 @@ fn switch_wanted() -> bool {
         SWITCH_COOLDOWN.store(cd - 1, Relaxed);
         return false;
     }
-    let (cur, want) = (fsr::active(), fsr::want_chain(effective_backend()));
+    let (cur, want) = (output(), wanted_output());
     if cur != want {
         SWITCH_COOLDOWN.store(120, Relaxed);
-        log(&format!("FG: swap-chain backend {} -> {}: asking the game to re-create its swap-chain", if cur { "FidelityFX" } else { "Streamline" }, if want { "FidelityFX" } else { "Streamline" }));
+        log(&format!("FG: swap-chain backend {cur:?} -> {want:?}: asking the game to re-create its swap-chain"));
         return true;
     }
     false
@@ -1793,11 +1904,11 @@ pub(crate) fn log_swapchain_state(why: &str) {
         let backend = BACKEND_NAMES[effective_backend().min(XESS) as usize];
         let ffx = fsr::chain_handle();
         log(&format!(
-            "SWAPCHAIN STATE ({why}): selected {backend}, swap-chain backend wanted {} / active {}, FidelityFX swap-chain {ffx:#x}{}, \
+            "SWAPCHAIN STATE ({why}): selected {backend}, swap-chain backend wanted {:?} / active {:?}, FidelityFX swap-chain {ffx:#x}{}, \
              game's Streamline swap-chains alive {game}, held back for oldSwapchain {held} (old FidelityFX real one: {}), destroyed by us (game's destroy ignored) {dead}, \
              real swap-chains: {}",
-            if fsr::want_chain(effective_backend()) { "FidelityFX" } else { "Streamline" },
-            if fsr::active() { "FidelityFX" } else { "Streamline" },
+            wanted_output(),
+            output(),
             if fsr::failed() { " (FSR switched off for this session)" } else { "" },
             fsr::retired_handle(),
             realsc::describe()
@@ -2134,7 +2245,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     // game's own later destroy of an old one does nothing (DEAD).
     if u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000 {
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
-        let want_ffx = catch_unwind(|| fsr::want_chain(effective_backend())).unwrap_or(false);
+        let want_ffx = catch_unwind(|| wanted_output() == Output::FidelityFX).unwrap_or(false);
         let old_ffx = fsr::owns(old);
         if want_ffx || old_ffx {
             switching = true;

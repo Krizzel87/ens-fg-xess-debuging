@@ -3,11 +3,15 @@
 // window, a window resize, frame generation off, HDR10. Exit code 0 = all steps passed.
 //   present_test.exe <folder> [vendor id, default 10de] [generated frames, default 1]
 // <folder> holds ensxefg_bridge.dll, or is laid out like the game's (vulkan-1.dll of ens-fg and
-// Mods\EnshroudedFrameGen with the bridge and xefg_present=1 in ens-fg.ini). In the second case
+// Mods\EnshroudedFrameGen with the bridge and fg_backend=3 in ens-fg.ini). In the second case
 // the whole mod runs, with the game's own Reflex calls; without an upscaler there is nothing to
 // generate frames from, so only the output is tested.
+//   present_test.exe <folder> <vendor id> 1 <N> [rounds] [oldfirst,hdr,vsync]
+// goes through each change between Off, DLSS FG, FSR FG and XeSS FG (fg_test_cycle=N in ens-fg.ini).
 #include "ensxefg_bridge.h"
 #include <windows.h>
+#include <dxgi1_6.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -17,7 +21,7 @@
 #include <vector>
 
 #define FNS(X) \
-    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) \
+    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties) \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkDestroyInstance) X(vkGetDeviceProcAddr) \
     X(vkCreateWin32SurfaceKHR) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
     X(vkGetDeviceQueue) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) \
@@ -90,6 +94,36 @@ static void bridge_log(const char* s) {
     std::printf("    bridge: %s\n", s);
     std::sscanf(s, "Stand: %llu Bilder vom Spiel, %llu ausgegeben", &g_in, &g_out);
 }
+/// Memory of this process in MB: on the graphics card, in RAM.
+static void print_memory(const char* when) {
+    LUID luid{};
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    vkGetPhysicalDeviceProperties2(g_pd, &p);
+    std::memcpy(&luid, id.deviceLUID, sizeof luid);
+    IDXGIFactory4* f{};
+    IDXGIAdapter3* a{};
+    DXGI_QUERY_VIDEO_MEMORY_INFO v{};
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumAdapterByLuid(luid, IID_PPV_ARGS(&a))))
+        a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &v);
+    if (a) a->Release();
+    if (f) f->Release();
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m);
+    DWORD handles = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles);
+    std::printf("memory %s: graphics card %llu MB, RAM %llu MB, %lu handles\n", when, v.CurrentUsage >> 20,
+                static_cast<unsigned long long>(m.PrivateUsage >> 20), handles);
+}
+
+static bool g_keep_going, g_vsync;
+static VkColorSpaceKHR g_space;
+static int g_want = 1;  // XeSS FG selected
+static bool g_on_xess, g_old_first;  // g_old_first: destroy the old swap-chain before making the new one
+static VkSwapchainKHR g_released;
+static int on_wanted() { return g_want; }
+static int on_leave() { return !g_want; }
+static void on_release(VkDevice, VkSwapchainKHR old, const VkAllocationCallbacks*);
 static void on_swapchain(uint32_t, uint32_t, VkFormat, VkColorSpaceKHR, const uint64_t*, uint32_t) {}
 static int on_frame(uint32_t, uint32_t, EnsxFrame* f) {
     if (!g_fg) return 0;
@@ -136,6 +170,12 @@ static void barrier(VkCommandBuffer c, VkImage i, VkImageLayout from, VkImageLay
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
+static void on_release(VkDevice d, VkSwapchainKHR old, const VkAllocationCallbacks* a) {
+    vkDeviceWaitIdle(d);
+    if (old) vkDestroySwapchainKHR(d, old, a);
+    g_released = old;
+}
+
 static void make_swapchain(uint32_t w, uint32_t h, VkFormat f, VkColorSpaceKHR cs) {
     vkDeviceWaitIdle(g_dev);
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -148,11 +188,16 @@ static void make_swapchain(uint32_t w, uint32_t h, VkFormat f, VkColorSpaceKHR c
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    ci.presentMode = g_vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+    if (g_old_first && g_sc) {
+        vkDestroySwapchainKHR(g_dev, g_sc, nullptr);
+        g_sc = VK_NULL_HANDLE;
+    }
     ci.oldSwapchain = g_sc;
     VkSwapchainKHR sc{};
+    g_released = VK_NULL_HANDLE;
     vk(vkCreateSwapchainKHR(g_dev, &ci, nullptr, &sc), "vkCreateSwapchainKHR");
-    if (g_sc) vkDestroySwapchainKHR(g_dev, g_sc, nullptr);
+    if (g_sc && g_sc != g_released) vkDestroySwapchainKHR(g_dev, g_sc, nullptr);
     g_sc = sc;
     uint32_t n = 0;
     vkGetSwapchainImagesKHR(g_dev, sc, &n, nullptr);
@@ -168,7 +213,31 @@ static void make_swapchain(uint32_t w, uint32_t h, VkFormat f, VkColorSpaceKHR c
     g_w = w;
     g_h = h;
     g_format = f;
+    g_space = cs;
     g_frames = 0;
+}
+
+static int g_red = 13;  // of the background: tells the pictures of two steps apart
+/// The red value the window shows at the top, -1 if it cannot be read.
+static int shown_red() {
+    RECT rc{};
+    GetClientRect(g_hwnd, &rc);
+    HDC w = GetDC(g_hwnd), m = CreateCompatibleDC(w);
+    BITMAPINFO b{};
+    b.bmiHeader = {sizeof(BITMAPINFOHEADER), rc.right, -rc.bottom, 1, 32, BI_RGB};
+    uint32_t* px{};
+    HBITMAP bm = CreateDIBSection(w, &b, DIB_RGB_COLORS, reinterpret_cast<void**>(&px), nullptr, 0);
+    HGDIOBJ before = SelectObject(m, bm);
+    int red = -1;
+    if (PrintWindow(g_hwnd, m, PW_CLIENTONLY | 2)) {
+        GdiFlush();
+        red = px[20 * rc.right + rc.right / 2] >> 16 & 255;
+    }
+    SelectObject(m, before);
+    DeleteObject(bm);
+    DeleteDC(m);
+    ReleaseDC(g_hwnd, w);
+    return red;
 }
 
 static VkResult draw() {
@@ -178,7 +247,8 @@ static VkResult draw() {
     vk(vkWaitForFences(g_dev, 1, &g_fence[k], VK_TRUE, 5000000000ull), "vkWaitForFences");
     uint32_t i = 0;
     VkResult r = vkAcquireNextImageKHR(g_dev, g_sc, UINT64_MAX, g_acquired[k], VK_NULL_HANDLE, &i);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return r;
+    const bool again = r == VK_SUBOPTIMAL_KHR;  // like the game: this frame still goes out
     vkResetFences(g_dev, 1, &g_fence[k]);
     VkCommandBuffer c = g_cmd[k];
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -187,7 +257,7 @@ static VkResult draw() {
     for (VkImage x : {g_images[i], g_motion.image, g_hudless.image, g_box.image}) barrier(c, x, U, G);
     barrier(c, g_depth.image, U, G, VK_IMAGE_ASPECT_DEPTH_BIT);
     const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, dep{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    const VkClearColorValue back{{0.05f, 0.1f, 0.2f, 1.0f}}, zero{}, white{{1.0f, 0.8f, 0.2f, 1.0f}};
+    const VkClearColorValue back{{g_red / 255.0f, 0.1f, 0.2f, 1.0f}}, zero{}, white{{1.0f, 0.8f, 0.2f, 1.0f}};
     const VkClearDepthStencilValue d{0.01f, 0};
     vkCmdClearColorImage(c, g_images[i], G, &back, 1, &all);
     vkCmdClearColorImage(c, g_motion.image, G, &zero, 1, &all);
@@ -213,7 +283,7 @@ static VkResult draw() {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &g_done[k], 1, &g_sc, &i, nullptr};
     r = vkQueuePresentKHR(g_queue, &pi);
     ++g_frames;
-    return r;
+    return r == VK_SUCCESS && again ? VK_SUBOPTIMAL_KHR : r;
 }
 
 /// What the game does with VK_NV_low_latency2, with whatever swap-chain handle it was given.
@@ -255,9 +325,9 @@ static int run(int count) {
     for (int i = 0; i < count; ++i) {
         reflex();
         const VkResult r = draw();
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            if (++rebuilt >= 20) return rebuilt;
-            make_swapchain(g_w, g_h, g_format, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
+            if (++rebuilt >= 20 && !g_keep_going) return rebuilt;
+            make_swapchain(g_w, g_h, g_format, g_space);
         } else {
             vk(r, "present");
         }
@@ -341,7 +411,7 @@ int main(int argc, char** argv) {
     vkGetDeviceQueue(g_dev, fam, 0, &g_queue);
     VkQueue second{};
     if (queues > 1) vkGetDeviceQueue(g_dev, fam, 1, &second);
-    EnsxInit init{inst, g_pd, g_dev, gipa, bridge_log, second, on_frame, 1, on_swapchain};
+    EnsxInit init{sizeof(EnsxInit), sizeof(EnsxFrame), inst, g_pd, g_dev, gipa, bridge_log, second, on_frame, 1, on_swapchain, on_wanted, on_release, on_leave};
     if (!g_mod) p_init(&init);
     if (nv) {
 #define DEV(p, n) p = reinterpret_cast<PFN_##n>(vkGetDeviceProcAddr(g_dev, #n))
@@ -373,6 +443,40 @@ int main(int argc, char** argv) {
         bad += !ok;
     };
     const VkFormat sdr = VK_FORMAT_B8G8R8A8_UNORM;
+    if (g_mod && argc > 4) {
+        // the mod switches by itself (fg_test_cycle=N in its ini, N = argv[4]), in this order
+        const int order[] = {1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3, 0}, every = std::atoi(argv[4]), rounds = argc > 5 ? std::atoi(argv[5]) : 1;
+        const std::string with = argc > 6 ? argv[6] : "";  // any of: oldfirst hdr vsync
+        g_old_first = with.find("oldfirst") != std::string::npos;
+        g_vsync = with.find("vsync") != std::string::npos;
+        const bool hdr = with.find("hdr") != std::string::npos;
+        g_keep_going = true;
+        if (hdr) make_swapchain(1280, 720, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+        else make_swapchain(1280, 720, sdr, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+        run(every * 9 / 10);
+        int wrong = 0, picture = 0, state = p_state();
+        for (int i = 0; i < 12 * rounds; ++i) {
+            const int b = order[i % 12];
+            if (b) state = b == 3 ? 2 : 0;
+            g_red = (hdr ? 40 : 20) + i * 37 % 200;  // PQ: 20 is as good as black
+            const int n = run(every), red = shown_red();
+            // HDR10: what PrintWindow makes of it is not the same value, only not black
+            const bool shown = hdr ? red > 0 : red >= g_red - 2 && red <= g_red + 2;
+            std::printf("change %d to %d: state %d, rebuilt %d times, the window shows %d (%d)\n", i, b, p_state(), n, red, g_red);
+            wrong += p_state() != state;
+            picture += !shown;
+            if (b == 1) print_memory("with a Vulkan output");
+        }
+        step("changes between Off, DLSS, FSR and XeSS", wrong == 0, wrong);
+        step("the right picture after each change", picture == 0, picture);
+        step("the game's Reflex calls", g_reflex_ok, 0);
+        vkDeviceWaitIdle(g_dev);
+        vkDestroySwapchainKHR(g_dev, g_sc, nullptr);
+        vkDestroyDevice(g_dev, nullptr);
+        vkDestroySurfaceKHR(inst, g_surface, nullptr);
+        std::printf(bad ? "%d step(s) NOT OK\n" : "all steps passed\n", bad);
+        return bad ? 1 : 0;
+    }
     make_swapchain(1280, 720, sdr, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
     std::printf("state %d (2 = XeSS FG), up to %d generated frame(s)\n", p_state(), p_max());
     int r = run(620);
@@ -392,6 +496,27 @@ int main(int argc, char** argv) {
     r = run(120);
     step("frame generation off", r == 0, r);
     g_fg = true;
+    if (!g_mod) {
+        // XeSS FG <-> Vulkan on the same window
+        make_swapchain(1600, 900, sdr, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+        int wrong = 0, picture = 0;
+        for (int i = 0; i < 24; ++i) {
+            g_old_first = i % 4 > 1;
+            g_want = i % 2;
+            if (g_want) make_swapchain(g_w, g_h, sdr, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);  // away: through on_leave
+            g_red = 20 + i * 9;
+            r = run(40);
+            const int red = shown_red();
+            wrong += p_state() != (g_want ? 2 : 0) || r != !g_want;
+            picture += red < g_red - 2 || red > g_red + 2;
+            if (red < g_red - 2 || red > g_red + 2) std::printf("switch %d: the window shows %d instead of %d\n", i, red, g_red);
+        }
+        g_old_first = false;
+        g_want = 1;
+        step("switching between XeSS FG and Vulkan", wrong == 0, wrong);
+        step("the right picture after each switch", picture == 0, picture);
+        make_swapchain(g_w, g_h, sdr, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    }
     make_swapchain(1600, 900, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
     r = run(240);
     step("HDR10 swap-chain", r == 0 && p_state() == 2, r);

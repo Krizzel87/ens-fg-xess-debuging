@@ -1,12 +1,13 @@
 //! XeSS FG through ensxefg_bridge.dll (mod folder). Without that DLL nothing happens.
-//! Step 1: report whether D3D12, XeFG and XeLL start. Step 2 (ens-fg.ini: xefg_present=1):
-//! the game's frames reach its window through D3D12. Step 3: XeSS frame generation on that
-//! output, switched in the graphics menu (xefg_fg=0 removes it, 2x to 4x in the menu).
+//! XeSS FG only exists for Direct3D 12: while it is selected, the bridge gives the game swap-chain
+//! images of its own and shows them in the game's window through D3D12 (swapchain.cpp). Any other
+//! choice in the graphics menu gives the window back to Vulkan; both ways without a restart.
+//! `xefg_fg=0` in ens-fg.ini leaves the bridge out.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
 type Hook = unsafe extern "C" fn(*const c_char, usize) -> usize;
 type Init = unsafe extern "C" fn(*const BridgeInit);
@@ -14,6 +15,8 @@ type Init = unsafe extern "C" fn(*const BridgeInit);
 /// EnsxInit (ensxefg_bridge.h)
 #[repr(C)]
 struct BridgeInit {
+    size: u32,
+    frame_size: u32,
     instance: usize,
     physical: usize,
     device: usize,
@@ -23,6 +26,9 @@ struct BridgeInit {
     frame: unsafe extern "C" fn(u32, u32, *mut Frame) -> i32,
     interpolated: u32,
     swapchain: unsafe extern "C" fn(u32, u32, u32, u32, *const u64, u32),
+    wanted: unsafe extern "C" fn() -> i32,
+    release: unsafe extern "C" fn(usize, u64, *const c_void),
+    leave: unsafe extern "C" fn() -> i32,
 }
 
 /// EnsxFrame (ensxefg_bridge.h)
@@ -48,7 +54,8 @@ struct Frame {
     interpolated: u32,
 }
 
-/// ensx_state of the bridge (0 until it is loaded).
+/// ensx_state of the bridge (0 until it is loaded): 0 = Vulkan shows the picture, 2 = the bridge
+/// does, -1 = Vulkan does and XeSS FG is not possible.
 static STATE_FN: AtomicUsize = AtomicUsize::new(0);
 
 fn state() -> i32 {
@@ -61,11 +68,6 @@ fn state() -> i32 {
 
 static MAX_FN: AtomicUsize = AtomicUsize::new(0);
 static LIMIT_FN: AtomicUsize = AtomicUsize::new(0);
-
-/// The bridge can change the XeLL frame limit while the game runs.
-pub fn has_limit() -> bool {
-    LIMIT_FN.load(Relaxed) != 0
-}
 
 /// Frame limit in frames shown per second (0 = off); the bridge applies it when it changes.
 fn set_limit(fps: u32) {
@@ -96,7 +98,7 @@ fn last_shown() -> u32 {
     }
 }
 
-/// The window is fed by the bridge: DLSS FG and FSR FG cannot work on it.
+/// The bridge shows the picture.
 pub fn owns_output() -> bool {
     state() > 0
 }
@@ -111,13 +113,40 @@ pub fn owns(sc: u64) -> bool {
     sc >> 48 == HANDLE_TAG
 }
 
-/// XeSS FG can be switched on (the XeFG swap-chain exists).
+/// The bridge knows the game's device.
+static READY: AtomicBool = AtomicBool::new(false);
+/// Does XeSS FG start on this graphics card? See `want_probe`.
+static PROBE: AtomicU32 = AtomicU32::new(NOT_ASKED);
+const NOT_ASKED: u32 = 0;
+const RUNNING: u32 = 1;
+const YES: u32 = 2;
+const NO: u32 = 3;
+
+/// XeSS FG can be selected.
 pub fn available() -> bool {
-    state() == 2
+    READY.load(Relaxed)
+        && state() >= 0
+        && match PROBE.load(Relaxed) {
+            YES => true,
+            // still selected from the last session: tried right away, without asking first
+            NOT_ASKED => crate::fg::requested_backend() == crate::fg::XESS,
+            _ => false,
+        }
 }
 
-/// Generated frames per rendered frame (0 = off), from ens-fg.ini.
-static INTERPOLATED: AtomicU32 = AtomicU32::new(1);
+/// The graphics menu is open: find out once whether to offer XeSS FG. It starts D3D12 and Intel's
+/// DLLs for a moment, on a thread of its own; whoever never opens that menu never gets that far.
+pub fn want_probe() {
+    if READY.load(Relaxed) && state() == 0 && !available() && PROBE.compare_exchange(NOT_ASKED, RUNNING, Relaxed, Relaxed).is_ok() {
+        let ok = std::thread::Builder::new().name("ens-xefg-probe".into()).spawn(|| {
+            let ok = std::panic::catch_unwind(probe).unwrap_or(false);
+            PROBE.store(if ok { YES } else { NO }, Relaxed);
+        });
+        if ok.is_err() {
+            PROBE.store(NO, Relaxed);
+        }
+    }
+}
 
 // ---------------------------------------------- layouts of the depth / motion-vector images
 /// The game alternates between several depth images, so each one seen is followed by itself.
@@ -255,7 +284,7 @@ fn frame_data(out: &mut Frame) -> Option<()> {
 unsafe extern "C" fn frame(swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
     std::panic::catch_unwind(|| {
         crate::fg::xefg_set_swap_size(swap_w, swap_h);
-        crate::fg::xefg_hotkey();
+        crate::fg::xefg_begin_frame();
         // the limit belongs to XeSS FG: none while it is off
         set_limit(if crate::fg::effective_backend() == crate::fg::XESS { crate::fg::xess_limit() } else { 0 });
         let filled = if crate::fg::effective_backend() == crate::fg::XESS {
@@ -284,10 +313,26 @@ unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, i
         // SAFETY: the bridge passes `count` image handles, valid during the call.
         let images = unsafe { std::slice::from_raw_parts(images, count as usize) };
         crate::fg::xefg_swapchain(w, h, format, colour_space, images);
+        PROBE.store(YES, Relaxed);
+        if let Ok(mut history) = HISTORY.lock() {
+            *history = None;
+        }
     });
 }
 
-/// The bridge's two entry points, only when D3D12 output is switched on.
+unsafe extern "C" fn wanted() -> i32 {
+    std::panic::catch_unwind(crate::fg::xefg_wanted).unwrap_or(false) as i32
+}
+
+unsafe extern "C" fn release(dev: usize, old: u64, alloc: *const c_void) {
+    let _ = std::panic::catch_unwind(|| crate::fg::xefg_release_window(dev, old, alloc));
+}
+
+unsafe extern "C" fn leave() -> i32 {
+    std::panic::catch_unwind(crate::fg::xefg_leave).unwrap_or(false) as i32
+}
+
+/// The bridge's two entry points, if it is installed.
 fn present_fns() -> Option<(Hook, Init)> {
     static FNS: OnceLock<Option<(Hook, Init)>> = OnceLock::new();
     *FNS.get_or_init(|| {
@@ -296,22 +341,9 @@ fn present_fns() -> Option<(Hook, Init)> {
         if !dll.is_file() {
             return None;
         }
-        let ini = dir.join("ens-fg.ini");
-        let txt = match crate::read_ini(&ini) {
-            Ok((t, _)) => t,
-            Err(e) => {
-                crate::log(&format!("XeFG: stage 5 build; {} cannot be read ({e}) -> D3D12 output off", ini.display()));
-                return None;
-            }
-        };
-        let on = txt.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "xefg_present" && v.trim() == "1");
-        // always one line, so the log shows which build runs and what it read
-        let value = |key: &str| txt.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).and_then(|(_, v)| v.trim().parse::<u32>().ok());
-        // 2x / 3x / 4x is chosen in the graphics menu; xefg_fg=0 removes XeSS FG
-        let frames = if value("xefg_fg") == Some(0) { 0 } else { 1 };
-        INTERPOLATED.store(frames, Relaxed);
-        crate::log(&format!("XeFG: stage 5 build; xefg_present=1 {} {}; XeSS FG {}", if on { "found in" } else { "NOT found in" }, ini.display(), if frames > 0 { "in the graphics menu" } else { "removed (xefg_fg=0)" }));
-        if !on {
+        let off = |txt: &str| txt.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "xefg_fg" && v.trim() == "0");
+        if crate::read_ini(&dir.join("ens-fg.ini")).is_ok_and(|(txt, _)| off(&txt)) {
+            crate::log("XeFG: left out (xefg_fg=0 in ens-fg.ini)");
             return None;
         }
         // SAFETY: NUL-terminated path.
@@ -320,41 +352,18 @@ fn present_fns() -> Option<(Hook, Init)> {
             crate::log("XeFG: ensxefg_bridge.dll does not load");
             return None;
         }
+        let names = [c"ensx_hook", c"ensx_present_init", c"ensx_state", c"ensx_max_interpolated", c"ensx_last_shown", c"ensx_set_limit", c"ensx_probe"];
         // SAFETY: valid module, NUL-terminated names.
-        let (h, i) = unsafe { (crate::GetProcAddress(m, c"ensx_hook".as_ptr() as *const u8), crate::GetProcAddress(m, c"ensx_present_init".as_ptr() as *const u8)) };
-        if h.is_null() || i.is_null() {
-            crate::log("XeFG: this ensxefg_bridge.dll is too old for xefg_present=1");
+        let f = names.map(|n| unsafe { crate::GetProcAddress(m, n.as_ptr() as *const u8) } as usize);
+        if let Some(i) = f.iter().position(|f| *f == 0) {
+            crate::log(&format!("XeFG: {:?} is missing in ensxefg_bridge.dll (take it and vulkan-1.dll from the same build)", names[i]));
             return None;
         }
-        // SAFETY: valid module, NUL-terminated name.
-        let st = unsafe { crate::GetProcAddress(m, c"ensx_state".as_ptr() as *const u8) };
-        if st.is_null() {
-            crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll (take both from the same build)");
-            return None;
+        for (slot, f) in [&STATE_FN, &MAX_FN, &SHOWN_FN, &LIMIT_FN, &PROBE_FN].into_iter().zip(&f[2..]) {
+            slot.store(*f, Relaxed);
         }
-        // SAFETY: as above.
-        let max = unsafe { crate::GetProcAddress(m, c"ensx_max_interpolated".as_ptr() as *const u8) };
-        if max.is_null() {
-            crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll (take both from the same build)");
-            return None;
-        }
-        // SAFETY: as above.
-        let shown = unsafe { crate::GetProcAddress(m, c"ensx_last_shown".as_ptr() as *const u8) };
-        if shown.is_null() {
-            crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll (take both from the same build)");
-            return None;
-        }
-        SHOWN_FN.store(shown as usize, Relaxed);
-        MAX_FN.store(max as usize, Relaxed);
-        // SAFETY: as above.
-        let limit = unsafe { crate::GetProcAddress(m, c"ensx_set_limit".as_ptr() as *const u8) };
-        if limit.is_null() {
-            crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll: no frame limit (take both from the same build)");
-        }
-        LIMIT_FN.store(limit as usize, Relaxed);
-        STATE_FN.store(st as usize, Relaxed);
         // SAFETY: signatures of ensxefg_bridge.h.
-        Some(unsafe { (std::mem::transmute::<*mut c_void, Hook>(h), std::mem::transmute::<*mut c_void, Init>(i)) })
+        Some(unsafe { (std::mem::transmute::<usize, Hook>(f[0]), std::mem::transmute::<usize, Init>(f[1])) })
     })
 }
 
@@ -382,6 +391,8 @@ unsafe extern "C" fn bridge_log(line: *const c_char) {
 pub fn device_created(physical: usize, device: usize) {
     let Some((_, init)) = present_fns() else { return };
     let info = BridgeInit {
+        size: std::mem::size_of::<BridgeInit>() as u32,
+        frame_size: std::mem::size_of::<Frame>() as u32,
         instance: crate::coexist::instance(),
         physical,
         device,
@@ -389,46 +400,37 @@ pub fn device_created(physical: usize, device: usize) {
         log: bridge_log,
         acquire_queue: crate::fg::fsr::acquire_queue(),
         frame,
-        interpolated: INTERPOLATED.load(Relaxed),
+        interpolated: 1, // to start with; the menu's choice comes with each frame
         swapchain,
+        wanted,
+        release,
+        leave,
     };
     // SAFETY: the struct matches EnsxInit and is copied by the bridge.
     unsafe { init(&info) };
+    if state() < 0 {
+        crate::log("XeFG: ensxefg_bridge.dll and vulkan-1.dll are not from the same build -> no XeSS FG");
+    } else {
+        READY.store(true, Relaxed);
+    }
 }
 
-pub fn probe() {
-    static ONCE: Once = Once::new();
-    // its own thread: nothing D3D12 runs inside the game's vkCreateDevice
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("ens-xefg-probe".into()).spawn(run);
-    });
-}
+static PROBE_FN: AtomicUsize = AtomicUsize::new(0);
 
-fn run() {
-    let dir = &crate::dirs().1;
-    let dll = dir.join("ensxefg_bridge.dll");
-    if !dll.is_file() {
-        return;
-    }
-    // SAFETY: NUL-terminated path.
-    let m = unsafe { crate::LoadLibraryW(crate::wide(&dll).as_ptr()) };
-    if m.is_null() {
-        crate::log("XeFG: ensxefg_bridge.dll does not load");
-        return;
-    }
-    // SAFETY: valid module, NUL-terminated name.
-    let f = unsafe { crate::GetProcAddress(m, c"ensx_probe".as_ptr() as *const u8) };
-    if f.is_null() {
-        crate::log("XeFG: ensx_probe missing in ensxefg_bridge.dll");
-        return;
-    }
+fn probe() -> bool {
     type Probe = unsafe extern "C" fn(*const u16, *mut u8, i32) -> i32;
+    let f = PROBE_FN.load(Relaxed);
+    if f == 0 {
+        return false;
+    }
+    let t = std::time::Instant::now();
     let mut out = vec![0u8; 4096];
     // SAFETY: signature of ensx_probe (probe.cpp); both buffers outlive the call.
-    let rc = unsafe { std::mem::transmute::<*mut std::ffi::c_void, Probe>(f)(crate::wide(dir).as_ptr(), out.as_mut_ptr(), out.len() as i32) };
+    let rc = unsafe { std::mem::transmute::<usize, Probe>(f)(crate::wide(&crate::dirs().1).as_ptr(), out.as_mut_ptr(), out.len() as i32) };
     let n = out.iter().position(|&b| b == 0).unwrap_or(out.len());
     for line in String::from_utf8_lossy(&out[..n]).lines() {
         crate::log(&format!("XeFG: {line}"));
     }
-    crate::log(&format!("XeFG: probe -> {rc} (0 = available)"));
+    crate::log(&format!("XeFG: {} on this graphics card ({} ms)", if rc == 0 { "available" } else { "not available" }, t.elapsed().as_millis()));
+    rc == 0
 }

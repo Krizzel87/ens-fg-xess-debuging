@@ -324,14 +324,36 @@ fn leaked_list(cell: &OnceLock<usize>) -> usize {
     *cell.get_or_init(|| Box::leak(vec![0u8; LIST_SIZE].into_boxed_slice()).as_mut_ptr() as usize)
 }
 
-const FG_DESC_BOTH: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x to 6x. Best quality.\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
-const FG_DESC_DLSS: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x to 6x.";
-const FG_DESC_FSR: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS Frame Generation needs a GeForce RTX 40 or newer).";
-const FG_DESC_FSR_LOCKED: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS FG on this card needs the DLSS FG Unlocker below).";
-const FG_DESC_XESS: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nXeSS FG: Intel XeSS Frame Generation.";
-const FG_DESC_NONE: &[u8] = b"Frame generation is not available on this graphics card / driver.";
-const FG_DESC_BOTH_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x. Best quality.\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
-const FG_DESC_DLSS_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x.";
+/// Description of the "Frame Generation" row: a line for each one offered. Each text is made once
+/// and kept (the game reads it after the call).
+fn fg_desc(dlss: bool, fsr: bool, xess: bool, unlocker: bool) -> &'static [u8] {
+    static MADE: Mutex<Vec<(u32, &'static [u8])>> = Mutex::new(Vec::new());
+    let (dlss_max, xess_max) = (if fg::max_mult() <= 2 { 2 } else { 6 }, fg::xess_max_mult());
+    let key = dlss as u32 | (fsr as u32) << 1 | (xess as u32) << 2 | (unlocker as u32) << 3 | dlss_max << 4 | xess_max << 8;
+    let Ok(mut made) = MADE.lock() else { return b"" };
+    if let Some((_, t)) = made.iter().find(|(k, _)| *k == key) {
+        return t;
+    }
+    let up_to = |max: u32| if max > 2 { format!("2x to {max}x") } else { "2x".into() };
+    let mut t = String::from("Generates extra frames between rendered ones for smoother motion.");
+    if dlss {
+        t += &format!("\nDLSS FG: NVIDIA DLSS Frame Generation, {}.{}", up_to(dlss_max), if fsr || xess { " Best quality." } else { "" });
+    }
+    if fsr {
+        t += "\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
+    }
+    if xess {
+        t += &format!("\nXeSS FG: Intel XeSS Frame Generation, {}.", up_to(xess_max));
+    }
+    if !dlss && !fsr && !xess {
+        t = "Frame generation is not available on this graphics card / driver.".into();
+    } else if !dlss {
+        t += if unlocker { "\nDLSS FG on this card needs the DLSS FG Unlocker below." } else { "\nDLSS FG needs a GeForce RTX 40 or newer." };
+    }
+    let t: &'static [u8] = Box::leak(t.into_bytes().into_boxed_slice());
+    made.push((key, t));
+    t
+}
 const MODE_DESC: &[u8] = b"Frames shown per rendered frame. Higher is smoother but adds a little latency and needs a high refresh rate display.";
 
 const LIMIT_DESC: &[u8] = b"Most frames shown per second, generated ones included (Intel XeLL). The rate reached can be somewhat lower. Low limits add input delay.";
@@ -368,7 +390,7 @@ fn draw_list(l: usize, aa: usize, entries: &[(u32, &'static [u8])], label: &'sta
     entries.iter().any(|(e, _)| *e == v).then_some(v)
 }
 
-/// "Frame Generation" (Off / DLSS FG / FSR FG, only what this GPU can do) and, for DLSS FG,
+/// "Frame Generation" (Off / DLSS FG / FSR FG / XeSS FG, only what this GPU can do) and, for DLSS FG and XeSS FG,
 /// "Frame Generation Mode" (2x .. the GPU's maximum) right below it. On RTX 20 / 30 / 40 also the
 /// "DLSS FG Unlocker (Experimental)" switch.
 fn draw_fg_rows(aa: usize) {
@@ -380,22 +402,13 @@ fn draw_fg_rows(aa: usize) {
     if fsr {
         entries.push((2, b"FSR FG"));
     }
+    crate::xefg::want_probe();
     let xess = fg::xess_available();
     if xess {
         entries.push((3, b"XeSS FG"));
     }
     let unlocker = crate::mfg::toggle();
-    let only_2x = fg::max_mult() <= 2;
-    let desc = match (dlss, fsr) {
-        _ if xess => FG_DESC_XESS,
-        (true, true) if only_2x => FG_DESC_BOTH_2X,
-        (true, true) => FG_DESC_BOTH,
-        (true, false) if only_2x => FG_DESC_DLSS_2X,
-        (true, false) => FG_DESC_DLSS,
-        (false, true) if unlocker.is_some() => FG_DESC_FSR_LOCKED,
-        (false, true) => FG_DESC_FSR,
-        _ => FG_DESC_NONE,
-    };
+    let desc = fg_desc(dlss, fsr, xess, unlocker.is_some());
     let cur = fg::effective_backend();
     if let Some(v) = draw_list(leaked_list(&FG_LIST), aa, &entries, b"Frame Generation", desc, dlss || fsr || xess, cur) {
         if v != cur {
@@ -428,17 +441,15 @@ fn draw_fg_rows(aa: usize) {
                 fg::request_mult(v);
             }
         }
-        if crate::xefg::has_limit() {
-            let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS")];
-            let cur = fg::xess_limit();
-            if !limits.iter().any(|(v, _)| *v == cur) {
-                limits.push((cur, b"Custom (ini)"));
-            }
-            if let Some(v) = draw_list(leaked_list(&LIMIT_LIST), aa, &limits, b"XeLL Frame Limit", LIMIT_DESC, true, cur) {
-                if v != cur {
-                    log(&format!("MENU: XeLL Frame Limit -> {v}"));
-                    fg::request_limit(v);
-                }
+        let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS")];
+        let cur = fg::xess_limit();
+        if !limits.iter().any(|(v, _)| *v == cur) {
+            limits.push((cur, b"Custom (ini)"));
+        }
+        if let Some(v) = draw_list(leaked_list(&LIMIT_LIST), aa, &limits, b"XeLL Frame Limit", LIMIT_DESC, true, cur) {
+            if v != cur {
+                log(&format!("MENU: XeLL Frame Limit -> {v}"));
+                fg::request_limit(v);
             }
         }
     }

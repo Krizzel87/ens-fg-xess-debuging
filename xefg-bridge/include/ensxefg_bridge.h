@@ -75,6 +75,8 @@ typedef struct EnsxFrame {
 typedef int (*EnsxFrameFn)(uint32_t swapWidth, uint32_t swapHeight, EnsxFrame* out);
 
 typedef struct EnsxInit {
+    uint32_t                  size;       /* sizeof(EnsxInit) and sizeof(EnsxFrame) of the caller: */
+    uint32_t                  frameSize;  /* the bridge stays off when they differ from its own */
     VkInstance                instance;
     VkPhysicalDevice          physical;
     VkDevice                  device;
@@ -86,12 +88,21 @@ typedef struct EnsxInit {
     /* Neue Swapchain mit den Bildern, die das Spiel bekommt. */
     void (*swapchain)(uint32_t width, uint32_t height, VkFormat, VkColorSpaceKHR,
                       const uint64_t* images, uint32_t count);
+    /* XeSS FG on demand. Each new swap-chain: 1 = through XeSS FG, 0 = a normal Vulkan one. */
+    int (*wanted)(void);
+    /* Before the first XeSS FG swap-chain takes the window: destroy every Vulkan swap-chain on it.
+       `old` = oldSwapchain of the game's create info. */
+    void (*release)(VkDevice, VkSwapchainKHR old, const VkAllocationCallbacks*);
+    /* Each acquire on a XeSS FG swap-chain: 1 = have the game make a new swap-chain (the image is
+       acquired all the same, the game is told VK_SUBOPTIMAL_KHR). */
+    int (*leave)(void);
 } EnsxInit;
 
 ENSXEFG_API void  ensx_present_init(const EnsxInit*);
 // Fuer die Vulkan-Funktionen der Swapchain: liefert den Ersatz und merkt sich `next`.
 ENSXEFG_API void* ensx_hook(const char* name, void* next);
-// 0 = Ausgabe ueber Vulkan, 1 = D3D12 ohne XeFG, 2 = D3D12 mit XeFG (im Menue schaltbar).
+// 0 = the window is fed by Vulkan, 2 = by D3D12 with XeSS FG, -1 = by Vulkan and XeSS FG is not
+// possible (it failed in this session, or the swap-chain has a format it cannot do).
 ENSXEFG_API int   ensx_state(void);
 // Hoechste Zahl Zwischenbilder je Bild, die die GPU kann (0 = noch unbekannt).
 ENSXEFG_API int   ensx_max_interpolated(void);

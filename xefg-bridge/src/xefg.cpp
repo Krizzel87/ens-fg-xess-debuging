@@ -82,7 +82,7 @@ struct Xefg::Impl {
     double presentMs{};                 // and Present (present thread)
     LARGE_INTEGER presentStart{};
     uint32_t lastShown{1};
-    int shown{};                   // Diagnosezeilen zu den Bilddaten
+    inline static int shown{};     // lines about the frame data, for the whole session
 
     void marker(xell_latency_marker_type_t m) { marker(m, id); }
     void marker(xell_latency_marker_type_t m, uint32_t frame) {

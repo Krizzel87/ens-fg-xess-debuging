@@ -95,8 +95,6 @@ struct State {
     std::mutex mx;
     EnsxInit init{};
     bool ready{};
-    bool disabled{};   // nach einem Fehler vor der ersten DXGI-Swapchain: normaler Vulkan-Weg
-    bool tookOver{};   // das Fenster gehoert jetzt D3D12
     Vk vk;
     EnsxBridge* bridge{};
     EnsxFence toD3d{};  // Vulkan signalisiert, D3D12 wartet
@@ -108,13 +106,13 @@ struct State {
     VkQueue lastPresentQueue{};
     uint64_t nextHandle{0xE5F0000000000001ull};  // the top 16 bits are HANDLE_TAG in ens-fg's xefg.rs
     uint64_t presented{};
-    bool fgFailed{};   // XeFG ging nicht: bis zum Ende ohne
+    bool fgFailed{};   // XeFG does not work: Vulkan for the rest of the session
     int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
     bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
 };
 
 // fuer ensx_state: ohne Sperre lesbar (ens-fg fragt auch aus dem frame-Aufruf heraus)
-std::atomic<int> g_state{0};  // 0 Vulkan, 1 D3D12 ohne XeFG, 2 D3D12 mit XeFG
+std::atomic<int> g_state{0};  // 0 Vulkan, 2 D3D12 with XeFG, -1 Vulkan and XeFG not possible
 std::atomic<int> g_maxInterpolated{0};
 std::atomic<int> g_shown{1};  // for ensx_last_shown
 
@@ -268,7 +266,7 @@ VkResult present_failed() {
     }
     if (s.presenter && s.presenter->fg && !s.fgFailed && ++s.fgErrors >= 3) {
         s.fgFailed = true;
-        logf("XeFG faellt aus: ab jetzt Ausgabe ohne Zwischenbilder");
+        logf("XeSS FG failed 3 times in a row: back to Vulkan for this session");
     }
     return VK_ERROR_OUT_OF_DATE_KHR;
 }
@@ -417,13 +415,10 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     const UINT buffers = 3;
     VkResult old = VK_SUCCESS;
     last_present_failed(old);  // counts for the decision below; a lost device fails further down
-    // XeFG kann kein scRGB (FP16)
-    const bool wantFg = s.init.frame && s.init.interpolated && !s.fgFailed &&
-                        fmt != DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (s.presenter) {
         wait_presenter_idle();
         if (s.presenter->fg) s.presenter->fg->disable();
-        if (s.presenter->hwnd != hwnd || (s.presenter->fg != nullptr) != wantFg) {
+        if (s.presenter->hwnd != hwnd) {
             set_current(nullptr);
             s.presenter.reset();
         }
@@ -455,38 +450,40 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         d.Flags = p->flags;
-        if (wantFg) {
-            p->fg = ensx::Xefg::create(d3d, s.init.interpolated, s.init.log);
-            if (!p->fg || !p->fg->init(queue, factory.Get(), hwnd, d, p->chain.ReleaseAndGetAddressOf())) {
-                p->chain.Reset();
-                p->fg.reset();
-                s.fgFailed = true;
-                logf("XeFG nicht moeglich: Ausgabe ohne Zwischenbilder");
-            }
-            // Intel's driver paces the images itself, and there XeLL has to hold back the game.
-            ComPtr<IDXGIAdapter1> adapter;
-            DXGI_ADAPTER_DESC1 ad{};
-            p->ownThread = p->fg && SUCCEEDED(factory->EnumAdapterByLuid(d3d->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
-                           SUCCEEDED(adapter->GetDesc1(&ad)) && ad.VendorId != 0x8086;
-            if (p->ownThread) logf("Present runs on its own thread");
+        p->fg = ensx::Xefg::create(d3d, s.init.interpolated, s.init.log);
+        if (!p->fg || !p->fg->init(queue, factory.Get(), hwnd, d, p->chain.ReleaseAndGetAddressOf())) {
+            p->chain.Reset();
+            return false;
         }
-        if (!p->chain) {
-            ComPtr<IDXGISwapChain1> chain;
-            hr = factory->CreateSwapChainForHwnd(queue, hwnd, &d, nullptr, nullptr, &chain);
-            if (FAILED(hr)) { logf("CreateSwapChainForHwnd 0x%08lx", static_cast<unsigned long>(hr)); return false; }
-            hr = chain.As(&p->chain);
-            if (FAILED(hr)) return false;
-        }
+        // Intel's driver paces the images itself, and there XeLL has to hold back the game.
+        ComPtr<IDXGIAdapter1> adapter;
+        DXGI_ADAPTER_DESC1 ad{};
+        p->ownThread = SUCCEEDED(factory->EnumAdapterByLuid(d3d->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
+                       SUCCEEDED(adapter->GetDesc1(&ad)) && ad.VendorId != 0x8086;
+        if (p->ownThread) logf("Present runs on its own thread");
         factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
         s.presenter = std::move(p);
-        s.tookOver = true;
     }
     g_maxInterpolated = s.presenter->fg ? static_cast<int>(s.presenter->fg->maxInterpolated()) : 0;
-    g_state = s.presenter->fg ? 2 : 1;
+    g_state = 2;
     set_current(s.presenter->fg);
     HRESULT hr = s.presenter->chain->SetColorSpace1(space);
     if (FAILED(hr)) logf("Farbraum %d nicht gesetzt 0x%08lx", space, static_cast<unsigned long>(hr));
     return true;
+}
+
+// The D3D12 output lets go of the window; the game's swap-chains on it are out of date from here on.
+void leave_window() {
+    State& s = S();
+    if (!s.presenter) return;
+    wait_presenter_idle();
+    VkResult ignored = VK_SUCCESS;
+    last_present_failed(ignored);
+    if (s.presenter->fg) s.presenter->fg->disable();
+    set_current(nullptr);
+    s.presenter.reset();
+    for (auto& [h, sw] : s.swaps) sw->retired = true;
+    g_state = s.fgFailed ? -1 : 0;
 }
 
 // ------------------------------------------------------------------ die Ersatzfunktionen
@@ -557,7 +554,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroySurface(VkInstance i, VkSurfaceKHR surface, 
                 wait_presenter_idle();
                 set_current(nullptr);
                 s.presenter.reset();
-                g_state = 0;
+                g_state = s.fgFailed ? -1 : 0;
             }
             s.surfaces.erase(it);
         }
@@ -581,60 +578,93 @@ VKAPI_ATTR void VKAPI_CALL h_getQueue2(VkDevice d, const VkDeviceQueueInfo2* inf
     }
 }
 
+// The game's swap-chain through XeSS FG. nullptr: made (`out`), else why not.
+const char* create_xess(const VkSwapchainCreateInfoKHR* ci, HWND hwnd, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space,
+                        VkSwapchainKHR* out) {
+    State& s = S();
+    if (!setup()) return "no D3D12 device for this graphics card";
+    if (Swap* old = find(ci->oldSwapchain)) old->retired = true;
+    auto sw = std::make_unique<Swap>();
+    sw->hwnd = hwnd;
+    sw->width = ci->imageExtent.width;
+    sw->height = ci->imageExtent.height;
+    sw->layers = ci->imageArrayLayers;
+    sw->format = ci->imageFormat;
+    RECT client{};
+    if (GetClientRect(sw->hwnd, &client)) {
+        sw->clientW = client.right;
+        sw->clientH = client.bottom;
+    }
+    sw->interval = (ci->presentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                    ci->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 1 : 0;
+    const uint32_t count = std::min(std::max(ci->minImageCount, 3u), kMaxImages);
+    if (!make_images(*sw, *ci, count) || !make_presenter(hwnd, *sw, fmt, space)) {
+        free_swap(*sw);
+        return "the output could not be made";
+    }
+    const uint64_t h = s.nextHandle++;
+    logf("XeSS FG output: %ux%u, VkFormat %d, colour space %d, %u images, VSync %u",
+         sw->width, sw->height, sw->format, ci->imageColorSpace, count, sw->interval);
+    if (s.init.swapchain) {  // vor den Views des Spiels: HUD-Trennung braucht die Bilder
+        uint64_t images[kMaxImages]{};
+        for (uint32_t i = 0; i < count; ++i) images[i] = key(sw->slots[i].image);
+        s.init.swapchain(sw->width, sw->height, sw->format, ci->imageColorSpace, images, count);
+    }
+    s.swaps[h] = std::move(sw);
+    *out = (VkSwapchainKHR)h;
+    return nullptr;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* ci,
                                                  const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
     State& s = S();
+    HWND hwnd = nullptr;
+    DXGI_FORMAT fmt{};
+    DXGI_COLOR_SPACE_TYPE space{};
+    bool ready, holding = false;
     {
         std::lock_guard<std::mutex> l(s.mx);
-        auto surface = ci ? s.surfaces.find(ci->surface) : s.surfaces.end();
-        DXGI_FORMAT fmt{};
-        DXGI_COLOR_SPACE_TYPE space{};
-        const char* no = nullptr;
-        if (s.disabled) no = "abgeschaltet";
-        else if (!s.ready || dev != s.init.device) no = "anderes Geraet";
-        else if (!ci || !out || surface == s.surfaces.end()) no = "Fenster unbekannt";
-        else if (!dxgi_format(ci->imageFormat, ci->imageColorSpace, fmt, space)) no = "Format/Farbraum nicht unterstuetzt";
-        else if (!setup()) no = "Bruecke nicht bereit";
-        if (!no) {
-            if (Swap* old = find(ci->oldSwapchain)) old->retired = true;
-            auto sw = std::make_unique<Swap>();
-            sw->hwnd = surface->second;
-            sw->width = ci->imageExtent.width;
-            sw->height = ci->imageExtent.height;
-            sw->layers = ci->imageArrayLayers;
-            sw->format = ci->imageFormat;
-            RECT client{};
-            if (GetClientRect(sw->hwnd, &client)) {
-                sw->clientW = client.right;
-                sw->clientH = client.bottom;
-            }
-            sw->interval = (ci->presentMode == VK_PRESENT_MODE_FIFO_KHR ||
-                            ci->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 1 : 0;
-            const uint32_t count = std::min(std::max(ci->minImageCount, 3u), kMaxImages);
-            if (make_images(*sw, *ci, count) && make_presenter(surface->second, *sw, fmt, space)) {
-                const uint64_t h = s.nextHandle++;
-                logf("D3D12-Ausgabe aktiv: %ux%u, VkFormat %d, Farbraum %d, %u Bilder, VSync %u",
-                     sw->width, sw->height, sw->format, ci->imageColorSpace, count, sw->interval);
-                if (s.init.swapchain) {  // vor den Views des Spiels: HUD-Trennung braucht die Bilder
-                    uint64_t images[kMaxImages]{};
-                    for (uint32_t i = 0; i < count; ++i) images[i] = key(sw->slots[i].image);
-                    s.init.swapchain(sw->width, sw->height, sw->format, ci->imageColorSpace, images, count);
-                }
-                s.swaps[h] = std::move(sw);
-                *out = (VkSwapchainKHR)h;
-                return VK_SUCCESS;
-            }
-            free_swap(*sw);
-            no = "Aufbau fehlgeschlagen";
-        }
-        if (s.tookOver) {  // das Fenster gehoert D3D12: eine Vulkan-Swapchain ginge nicht mehr
-            logf("Swapchain nicht erzeugt (%s)", no);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        s.disabled = true;
-        logf("D3D12-Ausgabe nicht moeglich (%s): normaler Vulkan-Weg", no);
+        ready = s.ready && dev == s.init.device;
     }
-    return n_createSwapchain(dev, ci, a, out);
+    if (!ready || !ci || !out) return n_createSwapchain(dev, ci, a, out);
+    {
+        std::lock_guard<std::mutex> l(s.mx);
+        auto surface = s.surfaces.find(ci->surface);
+        if (surface != s.surfaces.end()) hwnd = surface->second;
+        // XeFG cannot do scRGB (FP16)
+        const bool can = !s.fgFailed && hwnd && dxgi_format(ci->imageFormat, ci->imageColorSpace, fmt, space) &&
+                         fmt != DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (!can && g_state.load() == 0) {
+            g_state = -1;
+            if (!s.fgFailed) logf("XeSS FG not possible with VkFormat %d, colour space %d", ci->imageFormat, ci->imageColorSpace);
+        } else if (can && g_state.load() < 0) {
+            g_state = 0;
+        }
+        if (!can) hwnd = nullptr;
+        holding = s.presenter != nullptr;
+    }
+    // The three calls into ens-fg run without the lock: it waits for the GPU and destroys swap-chains.
+    if (hwnd && s.init.wanted && !s.init.wanted()) hwnd = nullptr;
+    if (hwnd && !holding && s.init.release) s.init.release(dev, ci->oldSwapchain, a);
+    VkSwapchainCreateInfoKHR mine = *ci;
+    {
+        std::lock_guard<std::mutex> l(s.mx);
+        if (hwnd) {
+            const char* no = create_xess(ci, hwnd, fmt, space, out);
+            if (!no) return VK_SUCCESS;
+            s.fgFailed = true;
+            logf("XeSS FG is off for this session (%s): back to Vulkan", no);
+            if (!holding) mine.oldSwapchain = VK_NULL_HANDLE;  // release() destroyed it
+        }
+        if (s.presenter) {
+            leave_window();
+            logf("the window goes back to Vulkan");
+        }
+        if (s.fgFailed) g_state = -1;
+        // the driver does not know our handles
+        if (find(mine.oldSwapchain) || key(mine.oldSwapchain) >> 48 == 0xE5F0) mine.oldSwapchain = VK_NULL_HANDLE;
+    }
+    return n_createSwapchain(dev, &mine, a, out);
 }
 
 VKAPI_ATTR void VKAPI_CALL h_destroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
@@ -668,6 +698,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_getImages(VkDevice dev, VkSwapchainKHR sc, uint
 
 VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout,
                                          VkSemaphore semaphore, VkFence fence, uint32_t* index) {
+    bool ours = false;
     {
         State& s = S();
         std::lock_guard<std::mutex> l(s.mx);
@@ -693,9 +724,10 @@ VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64
             if (r != VK_SUCCESS) return r;
             sw->next = (i + 1) % static_cast<uint32_t>(sw->slots.size());
             *index = i;
-            return VK_SUCCESS;
+            ours = true;
         }
     }
+    if (ours) return S().init.leave && S().init.leave() ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
     return n_acquire(dev, sc, timeout, semaphore, fence, index);
 }
 
@@ -1113,7 +1145,6 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
             }
             logf("Geraet wird beendet, %llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
             s.ready = false;
-            s.tookOver = false;
             s.queues.clear();
             s.lastPresentQueue = VK_NULL_HANDLE;
         }
@@ -1123,16 +1154,39 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
 
 } // namespace
 
+// The graphics card of the game's Vulkan device; false: not known, or the device was made without
+// the extensions for images shared with D3D12.
+bool game_adapter(LUID* luid) {
+    EnsxInit init;
+    {
+        std::lock_guard<std::mutex> l(S().mx);
+        if (!S().ready) return false;
+        init = S().init;
+    }
+    auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(init.gipa(init.instance, "vkGetDeviceProcAddr"));
+    auto props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(init.gipa(init.instance, "vkGetPhysicalDeviceProperties2"));
+    if (!gdpa || !props2 || !gdpa(init.device, "vkGetMemoryWin32HandlePropertiesKHR") || !gdpa(init.device, "vkImportSemaphoreWin32HandleKHR"))
+        return false;
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    props2(init.physical, &props);
+    std::memcpy(luid, id.deviceLUID, sizeof *luid);
+    return id.deviceLUIDValid;
+}
+
 extern "C" {
 
 void ensx_present_init(const EnsxInit* init) {
     State& s = S();
     std::lock_guard<std::mutex> l(s.mx);
     if (!init || s.ready) return;
+    if (init->size != sizeof(EnsxInit) || init->frameSize != sizeof(EnsxFrame)) {
+        g_state = -1;  // DLLs of two builds; nothing in the struct can be trusted, not even log
+        return;
+    }
     s.init = *init;
     s.ready = true;
-    logf("D3D12-Ausgabe eingeschaltet (xefg_present=1), Zwischenbilder %u, Acquire-Queue %s",
-         init->interpolated, init->acquireQueue ? "eigene" : "vom Spiel");
+    logf("XeSS FG bridge ready, acquire queue %s", init->acquireQueue ? "of the mod" : "of the game");
 }
 
 void* ensx_hook(const char* name, void* next) {

@@ -1,4 +1,4 @@
-// Testschritt 1: Starten D3D12, XeFG und XeLL auf der Intel-GPU?
+// Do D3D12, XeFG and XeLL start on the graphics card the game uses?
 // Erzeugt nur Kontexte und gibt sie wieder frei, veraendert nichts am Spiel.
 #include <windows.h>
 #include <d3d12.h>
@@ -33,6 +33,8 @@ HMODULE load(const std::wstring& dir, const wchar_t* name) {
 }
 } // namespace
 
+bool game_adapter(LUID* luid);  // swapchain.cpp
+
 #define FN(mod, name) auto p_##name = reinterpret_cast<decltype(&name)>(GetProcAddress(mod, #name)); \
     if (!p_##name) { r.line("Funktion fehlt: " #name); return -1; }
 
@@ -44,15 +46,15 @@ extern "C" __declspec(dllexport) int ensx_probe(const wchar_t* dir, char* out, i
 
     ComPtr<IDXGIFactory4> factory;
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) { r.line("keine DXGI-Factory"); return -1; }
+    LUID luid{};
+    if (!game_adapter(&luid)) { r.line("the game's Vulkan device cannot share images with D3D12"); return -1; }
     ComPtr<IDXGIAdapter1> adapter;
     DXGI_ADAPTER_DESC1 desc{};
-    bool found = false;
-    for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) == S_OK; ++i) {
-        adapter->GetDesc1(&desc);
-        if (desc.VendorId == 0x8086 && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) { found = true; break; }
+    if (FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) || FAILED(adapter->GetDesc1(&desc))) {
+        r.line("the game's graphics card is not known to DXGI");
+        return -1;
     }
-    if (!found) { r.line("keine Intel-GPU gefunden"); return -1; }
-    r.line("Adapter: %ls (0x%04x)", desc.Description, desc.DeviceId);
+    r.line("adapter: %ls (0x%04x)", desc.Description, desc.DeviceId);
 
     ComPtr<ID3D12Device> device;
     HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
