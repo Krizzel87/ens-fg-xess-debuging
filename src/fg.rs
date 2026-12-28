@@ -477,6 +477,12 @@ fn option_flags(menu_detection: bool, keep: bool) -> u32 {
     (if menu_detection { FLAG_MENU_DETECTION } else { 0 }) | (if keep { FLAG_RETAIN } else { 0 })
 }
 
+/// Pause DLSS FG for the settings screen? Only once it is loaded and has run its first frames
+/// (`check_in` = frames until its state is looked at), and not during the unlocker's check.
+fn settings_pause(open: bool, kept: bool, frames: u32, check_in: u32, checking: bool) -> bool {
+    open && !checking && (kept || (frames > 0 && check_in == 0))
+}
+
 /// What to send Streamline this frame: Some((generated frames, keep)) or None (nothing new).
 /// `want` = what the user asked for, `should` = what can run now. A pause (menu, map) keeps the
 /// resources; when DLSS FG is no longer wanted they are released, also if it was paused already
@@ -1129,7 +1135,13 @@ fn pre_present() {
         // never while the FidelityFX swap-chain is still the game's (switching FSR -> DLSS):
         // Streamline does not present it, and the re-create right after switches DLSS-G off again
         let ready = fr.eval_streak >= 3 && fr.resume_wait == 0 && fr.tags_set > 0 && !fsr::active();
-        let should = if ready { want } else { 0 };
+        // Streamline moves the UI from one frame to the next as well and guesses wrong in a
+        // scrolling list, with or without the hud-less / UI images: DLSS FG pauses while the
+        // settings are open (NVIDIA's guide asks for that in menus). It has run before, so it is
+        // loaded and closing the settings does not stutter.
+        let settings = settings_pause(crate::game::settings_open(), fr.kept, fr.cur_frames, fr.state_check_in, mfg::checking());
+        let miss = miss.or_else(|| (settings && ready && want > 0).then_some(diag::Miss::Settings));
+        let should = if ready && !settings { want } else { 0 };
         // FSR FG: same gating (inputs every frame, not right after a swap-chain re-creation)
         let fsr_on = effective_backend() == 2 && fsr::active() && fr.eval_streak >= 3 && fr.resume_wait == 0;
         fsr::set_generate(fsr_on);
@@ -1353,9 +1365,12 @@ pub(crate) fn xefg_leave() -> bool {
     switch_wanted()
 }
 
-/// XeSS FG takes the window: DXGI refuses one that still has a Vulkan swap-chain, so every one
-/// goes, with DLSS-G and FidelityFX. The game is re-creating its swap-chain (`old` = the one it
-/// names); its own later destroy of an old one does nothing (DEAD).
+/// XeSS FG takes over: DLSS-G and FidelityFX end. The last Vulkan swap-chain stays alive below the
+/// bridge's own child window, held back like one the game destroyed: the next Vulkan swap-chain
+/// takes the window over from it (oldSwapchain). Destroying it here once left the window unusable
+/// after HDR was switched off in between: every later create failed, frozen picture. The game is
+/// re-creating its swap-chain (`old` = the one it names); its own later destroy of that one does
+/// nothing (DEAD).
 pub(crate) fn xefg_release_window(dev: usize, old: u64, alloc: *const c_void) {
     log_swapchain_state(&format!("backend switch towards XeSS FG: before; game's create names oldSwapchain {old:#x}"));
     with_frame(|fr, _| {
@@ -1366,24 +1381,25 @@ pub(crate) fn xefg_release_window(dev: usize, old: u64, alloc: *const c_void) {
         fr.status_wait = None;
     });
     // FidelityFX's threads submit and present until it is torn down: before the wait below
-    fsr::teardown(dev, "switch to XeSS FG");
+    let old_ffx = fsr::owns(old);
+    fsr::teardown_keep_window(dev, "switch to XeSS FG");
     if let Some(v) = gpu::Vk::get() {
         gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
     }
     release_dlssg("switch to XeSS FG");
-    fsr::flush_retired("switch to XeSS FG");
-    flush_deferred("switch to XeSS FG");
-    destroy_leftovers(dev, alloc, "switch to XeSS FG");
     if old != 0 && !is_dead(old) {
-        // FidelityFX's, destroyed above
         if let Ok(mut g) = DEAD.lock() {
             g.push(old);
         }
+        live_remove(old);
+        if !old_ffx {
+            let prev = DEFERRED.lock().ok().and_then(|mut g| g.replace(Deferred { sc: old, dev, alloc: alloc as usize }));
+            if let Some(p) = prev {
+                destroy_now(&p, "a newer swap-chain is held back");
+            }
+        }
     }
-    let n = realsc::destroy_orphans(&[], "switch to XeSS FG");
-    if n > 0 {
-        log(&format!("FG: switch to XeSS FG: {n} orphaned real swap-chain(s) destroyed"));
-    }
+    log_swapchain_state("backend switch towards XeSS FG: after");
 }
 
 /// This frame's upscaler inputs: the first (main) view, the rest is dropped, as in `pre_present`.
@@ -2862,6 +2878,15 @@ pub fn selftest() -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn settings_screen_pauses_dlss_fg() {
+        assert!(settings_pause(true, false, 1, 0, false));
+        assert!(settings_pause(true, true, 0, 0, false)); // stays paused
+        assert!(!settings_pause(true, false, 0, 0, false)); // switched on in there: loads first
+        assert!(!settings_pause(true, false, 1, 12, false));
+        assert!(!settings_pause(true, false, 1, 0, true));
+        assert!(!settings_pause(false, true, 0, 0, false));
+    }
     #[test]
     fn menu_pauses_and_settings_release() {
         // on; menu opens (still wanted): paused; menu closes: on again

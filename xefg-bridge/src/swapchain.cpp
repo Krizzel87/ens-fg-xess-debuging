@@ -2,9 +2,10 @@
 // Bild in eine geteilte Textur kopiert und von D3D12 ueber eine DXGI-Swapchain ins Spielfenster
 // ausgegeben, mit Intel XeSS Frame Generation (xefg.cpp), wenn moeglich.
 //
-// Ein Fenster, das einmal eine DXGI-Flip-Swapchain hatte, nimmt oft keine Vulkan-Swapchain mehr
-// an. Deshalb: einmal entschieden, bleibt es fuer die ganze Sitzung dabei; zurueck auf Vulkan
-// geht es nur, solange noch keine DXGI-Swapchain erzeugt wurde.
+// The DXGI swap-chain lives in a child window of its own that covers the game's window. The game's
+// window never has one, and its last Vulkan swap-chain stays alive below, to be handed over as
+// oldSwapchain on the way back. Without that the driver can refuse the window for good
+// (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: seen after HDR was switched off while XeSS FG was on).
 #include "ensxefg_bridge.h"
 #include "xefg.h"
 
@@ -50,7 +51,8 @@ struct Vk {
 
 // Die DXGI-Swapchain bleibt bestehen, wenn das Spiel seine Swapchain neu erzeugt.
 struct Presenter {
-    HWND hwnd{};
+    HWND hwnd{};   // the game's window
+    HWND child{};  // ours, over its whole client area: the DXGI swap-chain is on this one
     std::shared_ptr<ensx::Xefg> fg;  // vor chain: wird nach ihr zerstoert
     ComPtr<IDXGISwapChain3> chain;
     ComPtr<ID3D12Fence> done;  // D3D12 ist mit einem Bild fertig
@@ -58,7 +60,12 @@ struct Presenter {
     uint64_t doneValue{};
     UINT flags{};
     bool ownThread{};  // Present runs on the present thread, see PresentThread
-    ~Presenter() { if (event) CloseHandle(event); }
+    ~Presenter() {
+        chain.Reset();
+        fg.reset();
+        if (event) CloseHandle(event);
+        if (child && !DestroyWindow(child)) PostMessageW(child, WM_CLOSE, 0, 0);  // another thread's
+    }
 };
 
 struct Slot {
@@ -106,6 +113,7 @@ struct State {
     VkQueue lastPresentQueue{};
     uint64_t nextHandle{0xE5F0000000000001ull};  // the top 16 bits are HANDLE_TAG in ens-fg's xefg.rs
     uint64_t presented{};
+    bool stuck{};      // Vulkan did not get the window back: this output stays, without XeSS FG
     bool fgFailed{};   // XeFG does not work: Vulkan for the rest of the session
     int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
     bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
@@ -407,6 +415,44 @@ bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
     return true;
 }
 
+LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+        case WM_NCHITTEST: return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_ERASEBKGND: return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// The window of the DXGI swap-chain: covers the game's, takes no input (disabled: mouse and
+// keyboard go to the game's window). nullptr if this is not the thread of the game's window,
+// which has to run the messages of its child.
+HWND make_child(HWND game) {
+    if (GetWindowThreadProcessId(game, nullptr) != GetCurrentThreadId()) {
+        logf("the swap-chain is not made on the window's thread");
+        return nullptr;
+    }
+    static const HINSTANCE module = [] {
+        HMODULE m{};
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&child_proc), &m);
+        return m;
+    }();
+    static const ATOM cls = [] {
+        WNDCLASSEXW c{sizeof c};
+        c.lpfnWndProc = child_proc;
+        c.hInstance = module;
+        c.lpszClassName = L"ensxefg_output";
+        return RegisterClassExW(&c);
+    }();
+    RECT rc{};
+    GetClientRect(game, &rc);
+    HWND h = cls ? CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(cls)), L"", WS_CHILD | WS_VISIBLE | WS_DISABLED,
+                                   0, 0, rc.right, rc.bottom, game, nullptr, module, nullptr) : nullptr;
+    if (!h) logf("no output window: error %lu", GetLastError());
+    return h;
+}
+
 // DXGI-Swapchain anlegen oder an die neue Groesse anpassen. Mit XeFG ist es dessen Proxy.
 bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
     State& s = S();
@@ -424,11 +470,16 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         }
     }
     if (s.presenter) {
+        RECT rc{};
+        if (GetClientRect(hwnd, &rc))
+            SetWindowPos(s.presenter->child, HWND_TOP, 0, 0, rc.right, rc.bottom, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         HRESULT hr = s.presenter->chain->ResizeBuffers(buffers, sw.width, sw.height, fmt, s.presenter->flags);
         if (FAILED(hr)) { logf("ResizeBuffers 0x%08lx", static_cast<unsigned long>(hr)); return false; }
     } else {
         auto p = std::make_unique<Presenter>();
         p->hwnd = hwnd;
+        p->child = make_child(hwnd);
+        if (!p->child) return false;
         ComPtr<IDXGIFactory5> factory;
         HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
         if (FAILED(hr)) { logf("DXGI-Factory 0x%08lx", static_cast<unsigned long>(hr)); return false; }
@@ -451,7 +502,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         d.Flags = p->flags;
         p->fg = ensx::Xefg::create(d3d, s.init.interpolated, s.init.log);
-        if (!p->fg || !p->fg->init(queue, factory.Get(), hwnd, d, p->chain.ReleaseAndGetAddressOf())) {
+        if (!p->fg || !p->fg->init(queue, factory.Get(), p->child, d, p->chain.ReleaseAndGetAddressOf())) {
             p->chain.Reset();
             return false;
         }
@@ -461,7 +512,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         p->ownThread = SUCCEEDED(factory->EnumAdapterByLuid(d3d->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
                        SUCCEEDED(adapter->GetDesc1(&ad)) && ad.VendorId != 0x8086;
         if (p->ownThread) logf("Present runs on its own thread");
-        factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        factory->MakeWindowAssociation(p->child, DXGI_MWA_NO_ALT_ENTER);
         s.presenter = std::move(p);
     }
     g_maxInterpolated = s.presenter->fg ? static_cast<int>(s.presenter->fg->maxInterpolated()) : 0;
@@ -621,7 +672,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchain
     HWND hwnd = nullptr;
     DXGI_FORMAT fmt{};
     DXGI_COLOR_SPACE_TYPE space{};
-    bool ready, holding = false;
+    bool ready, holding = false, back = false;
     {
         std::lock_guard<std::mutex> l(s.mx);
         ready = s.ready && dev == s.init.device;
@@ -643,28 +694,41 @@ VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchain
         if (!can) hwnd = nullptr;
         holding = s.presenter != nullptr;
     }
+    const HWND window = hwnd;
     // The three calls into ens-fg run without the lock: it waits for the GPU and destroys swap-chains.
     if (hwnd && s.init.wanted && !s.init.wanted()) hwnd = nullptr;
     if (hwnd && !holding && s.init.release) s.init.release(dev, ci->oldSwapchain, a);
     VkSwapchainCreateInfoKHR mine = *ci;
     {
         std::lock_guard<std::mutex> l(s.mx);
+        s.stuck = false;
         if (hwnd) {
             const char* no = create_xess(ci, hwnd, fmt, space, out);
             if (!no) return VK_SUCCESS;
             s.fgFailed = true;
             logf("XeSS FG is off for this session (%s): back to Vulkan", no);
-            if (!holding) mine.oldSwapchain = VK_NULL_HANDLE;  // release() destroyed it
         }
         if (s.presenter) {
             leave_window();
+            back = true;
             logf("the window goes back to Vulkan");
         }
         if (s.fgFailed) g_state = -1;
         // the driver does not know our handles
         if (find(mine.oldSwapchain) || key(mine.oldSwapchain) >> 48 == 0xE5F0) mine.oldSwapchain = VK_NULL_HANDLE;
     }
-    return n_createSwapchain(dev, &mine, a, out);
+    const VkResult r = n_createSwapchain(dev, &mine, a, out);
+    if (r == VK_SUCCESS || !back || !window || r == VK_ERROR_DEVICE_LOST) return r;
+    // Refused although it was handed over: the game would try for ever and show nothing. The
+    // picture goes on through this output, without frame generation, until the next swap-chain.
+    std::lock_guard<std::mutex> l(s.mx);
+    if (s.fgFailed) return r;
+    mine.oldSwapchain = VK_NULL_HANDLE;
+    const char* no = create_xess(&mine, window, fmt, space, out);
+    logf("Vulkan did not get the window back (VkResult %d): %s", r, no ? no : "the picture stays on the XeSS FG output, restart the game to use another frame generation");
+    if (no) return r;
+    s.stuck = true;
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL h_destroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
@@ -698,7 +762,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_getImages(VkDevice dev, VkSwapchainKHR sc, uint
 
 VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout,
                                          VkSemaphore semaphore, VkFence fence, uint32_t* index) {
-    bool ours = false;
+    bool ours = false, stay = false;
     {
         State& s = S();
         std::lock_guard<std::mutex> l(s.mx);
@@ -725,9 +789,10 @@ VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64
             sw->next = (i + 1) % static_cast<uint32_t>(sw->slots.size());
             *index = i;
             ours = true;
+            stay = s.stuck;
         }
     }
-    if (ours) return S().init.leave && S().init.leave() ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+    if (ours) return !stay && S().init.leave && S().init.leave() ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
     return n_acquire(dev, sc, timeout, semaphore, fence, index);
 }
 

@@ -90,7 +90,8 @@ typedef struct EnsxInit {
                       const uint64_t* images, uint32_t count);
     /* XeSS FG on demand. Each new swap-chain: 1 = through XeSS FG, 0 = a normal Vulkan one. */
     int (*wanted)(void);
-    /* Before the first XeSS FG swap-chain takes the window: destroy every Vulkan swap-chain on it.
+    /* Before the first XeSS FG swap-chain: nothing may present to the window any more. The Vulkan
+       swap-chain can stay (XeSS FG shows its images in a child window of its own).
        `old` = oldSwapchain of the game's create info. */
     void (*release)(VkDevice, VkSwapchainKHR old, const VkAllocationCallbacks*);
     /* Each acquire on a XeSS FG swap-chain: 1 = have the game make a new swap-chain (the image is
