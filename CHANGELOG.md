@@ -4,6 +4,18 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.2.5] - 2026-12-28
+
+### Fixed
+- RTX 20 / 30 / 40: the game could crash at start-up, at random, also with the DLSS FG Unlocker switched
+  off (since 1.2.3). The mod asked Windows' Vulkan loader about a Vulkan instance the game had already
+  destroyed, and the loader then ended the game.
+
+After such a crash the mod switches the DLSS FG Unlocker off. If yours is off and you did not do that,
+set it to On again in Settings > Graphics and restart the game.
+
+Thanks to itasli for finding and fixing this.
+
 ## [1.2.4] - 2026-12-25
 
 ### Fixed

@@ -1,6 +1,11 @@
 # Changelog for the Nexus Mods page: one section per version, one line per entry, plain text.
 # .github/workflows/nexus.yml uploads the section of the released version.
 
+## 1.2.5
+Fixed: on RTX 20 / 30 / 40 cards the game could crash at start-up, at random, also with the DLSS FG Unlocker switched off (since 1.2.3).
+After such a crash the mod switches the DLSS FG Unlocker off. If yours is off and you did not do that, set it to On again in Settings > Graphics and restart the game.
+Thanks to itasli for finding and fixing this!
+
 ## 1.2.4
 Fixed: with DLSS FG on, the game froze for a moment when closing the map in your base with The Worst Map Mod installed.
 Frames before and after a camera jump are no longer blended (DLSS FG and FSR FG).
