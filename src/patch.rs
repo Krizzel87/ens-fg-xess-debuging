@@ -161,7 +161,7 @@ pub fn detect(base: usize, size: usize) -> Build {
 impl Build {
     /// Address of a site: the known RVA on the exact build, otherwise by signature.
     pub fn locate(&self, s: &Site) -> Option<usize> {
-        if self.exact && s.rva != 0 {
+        if self.exact {
             return Some(self.base + s.rva);
         }
         find_unique(self.base, &sig(s.sig)).map(|a| a + s.at)
@@ -469,7 +469,7 @@ pub fn selftest() -> bool {
     let none = find_in(&[0u8; 64], &s).is_none();
     let parsed = s.bytes.len() == 11 && s.mask.iter().filter(|m| !**m).count() == 4;
     let tables = LAYOUTS.iter().all(|l| {
-        [&l.cam, &l.ups, &l.aa, &l.vsync, &l.settings, &l.root, &l.ngx_init, &l.set_ui, &l.create, &l.frame, &l.menu, &l.release, &l.eval]
+        [&l.cam, &l.ups, &l.aa, &l.vsync, &l.root, &l.ngx_init, &l.set_ui, &l.create, &l.frame, &l.menu, &l.release, &l.eval]
             .into_iter()
             .chain(l.reflex.as_ref())
             .all(|s| {

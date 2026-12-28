@@ -19,12 +19,10 @@ pub enum Miss {
     Dropped,
     Camera(camera::Report),
     Matrix,
-    /// the settings screen is open: DLSS FG would smear its lists while they scroll
-    Settings,
     /// inputs are there, but Streamline reported this DLSS-G status: off for a while
     Status(u32),
 }
-const KINDS: [&str; 10] = ["upscaler step not run", "other view", "parameters unreadable", "textures unreadable", "inputs dropped", "camera refused", "camera matrix", "Streamline error status", "window or swap-chain change", "settings open"];
+const KINDS: [&str; 9] = ["upscaler step not run", "other view", "parameters unreadable", "textures unreadable", "inputs dropped", "camera refused", "camera matrix", "Streamline error status", "window or swap-chain change"];
 const K_WINDOW: usize = 8;
 impl Miss {
     /// index into KINDS; the higher one of several in a frame is the one that counts
@@ -38,7 +36,6 @@ impl Miss {
             Miss::Camera(_) => 5,
             Miss::Matrix => 6,
             Miss::Status(_) => 7,
-            Miss::Settings => 9,
         }
     }
     pub fn text(&self) -> String {
@@ -50,7 +47,6 @@ impl Miss {
             Miss::Dropped => "the game destroyed the frame's depth / motion vectors before the present".into(),
             Miss::Camera(r) => r.text(),
             Miss::Matrix => "the camera gives no usable matrix".into(),
-            Miss::Settings => "the settings are open".into(),
             Miss::Status(s) => format!("Streamline reported DLSS-G status {s:#x}"),
         }
     }
@@ -79,7 +75,7 @@ pub fn take_miss() -> Miss {
 struct Pause {
     since: Instant,
     frame: u64,
-    kinds: [u32; 10],
+    kinds: [u32; 9],
     longest: f32,
     logged: bool,
 }
@@ -106,7 +102,7 @@ struct Diag {
     /// wanted, but not running and not paused: frames in a row
     waiting: u32,
     pauses: u32,
-    kinds: [u32; 10],
+    kinds: [u32; 9],
     paused_ms: f64,
     reloads: u32,
     hitches: u32,
@@ -125,7 +121,7 @@ static DIAG: Mutex<Diag> = Mutex::new(Diag {
     probe: None,
     waiting: 0,
     pauses: 0,
-    kinds: [0; 10],
+    kinds: [0; 9],
     paused_ms: 0.0,
     reloads: 0,
     hitches: 0,
@@ -141,7 +137,7 @@ fn worth_logging(n: u32) -> bool {
 fn ms(from: Instant, to: Instant) -> f32 {
     to.duration_since(from).as_secs_f32() * 1000.0
 }
-fn kinds_text(k: &[u32; 10]) -> String {
+fn kinds_text(k: &[u32; 9]) -> String {
     let t: Vec<String> = k.iter().zip(KINDS).filter(|(n, _)| **n > 0).map(|(n, s)| format!("{s} {n}x")).collect();
     if t.is_empty() { "none".into() } else { t.join(", ") }
 }
@@ -168,7 +164,7 @@ pub fn state(running: bool, wanted: bool, miss: Option<&Miss>, resume_wait: u32,
         if logged {
             log(&format!("FG: auto-off at frame {} (#{}): {}", frame(), d.pauses, miss.map(Miss::text).unwrap_or_else(|| format!("window or swap-chain change (waiting {resume_wait} frames)"))));
         }
-        d.pause = Some(Pause { since: now, frame: frame(), kinds: [0; 10], longest: 0.0, logged });
+        d.pause = Some(Pause { since: now, frame: frame(), kinds: [0; 9], longest: 0.0, logged });
         d.kinds[miss.map_or(K_WINDOW, Miss::kind)] += 1;
         d.probe = None;
     }
@@ -443,8 +439,8 @@ mod tests {
         miss(Miss::OtherView(1, 1, 2, 2));
         assert_eq!(take_miss(), Miss::Textures);
         assert_eq!(take_miss(), Miss::NotCalled);
-        assert_eq!(kinds_text(&[0; 10]), "none");
-        assert_eq!(kinds_text(&[2, 0, 0, 0, 0, 1, 0, 0, 0, 0]), "upscaler step not run 2x, camera refused 1x");
+        assert_eq!(kinds_text(&[0; 9]), "none");
+        assert_eq!(kinds_text(&[2, 0, 0, 0, 0, 1, 0, 0, 0]), "upscaler step not run 2x, camera refused 1x");
     }
 
     #[test]

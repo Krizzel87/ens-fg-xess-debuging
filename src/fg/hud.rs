@@ -1025,6 +1025,12 @@ fn publish(h: HudImg) {
     super::fsr::HUD_FRAME.store(FRAME_NO.load(Relaxed), Relaxed);
 }
 
+#[cfg(feature = "testhooks")]
+pub(super) fn test_publish(cmd: usize, h: HudImg, ui: u64, ui_view: u64, w: u32, ht: u32) {
+    publish(h);
+    super::tag_hud(cmd, h, ui, ui_view, w, ht);
+}
+
 // ------------------------------------------------------------------ SDR
 // The swap-chain images the game renders to (from vkGetSwapchainImagesKHR as the game got them:
 // Streamline's or our FidelityFX swap-chain's), their views, and the framebuffers / dynamic

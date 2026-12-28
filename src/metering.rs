@@ -28,7 +28,11 @@ static REAL: AtomicUsize = AtomicUsize::new(0);
 
 /// `real` = what the system loader returned for vkEnumerateDeviceExtensionProperties.
 pub fn wrap(real: usize) -> usize {
-    if real == 0 || !mfg::active() {
+    #[cfg(feature = "testhooks")]
+    let forced = std::env::var_os("ENS_NO_METERING").is_some();
+    #[cfg(not(feature = "testhooks"))]
+    let forced = false;
+    if real == 0 || !(mfg::active() || forced) {
         return real;
     }
     match REAL.compare_exchange(0, real, SeqCst, SeqCst) {
@@ -42,6 +46,8 @@ unsafe extern "system" fn hook(pd: usize, layer: *const c_char, count: *mut u32,
     // SAFETY: the loader's function (stored before this wrapper is handed out).
     let real = unsafe { std::mem::transmute::<usize, FnEnum>(REAL.load(SeqCst)) };
     let ours = layer.is_null() && !count.is_null() && catch_unwind(|| matches!(gpu::family_of_device(pd), gpu::Family::Turing | gpu::Family::Ampere)).unwrap_or(false);
+    #[cfg(feature = "testhooks")]
+    let ours = ours || (layer.is_null() && !count.is_null());
     if ours {
         // SAFETY: the caller's arguments, valid by the Vulkan contract (count checked above).
         if let Some(r) = catch_unwind(|| unsafe { filtered(real, pd, count, props) }).ok().flatten() {

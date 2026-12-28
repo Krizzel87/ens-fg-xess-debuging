@@ -156,6 +156,7 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
         } else {
             (0, 0, None)
         };
+        uikeep::real_created(handle, &b);
         let live = match LIVE.lock() {
             Ok(mut g) => {
                 g.retain(|r| r.handle != handle);
@@ -285,6 +286,7 @@ pub fn note_destroyed(handle: u64) {
     if handle == 0 {
         return;
     }
+    let _ = catch_unwind(|| uikeep::real_destroyed(handle));
     let known = match LIVE.lock() {
         Ok(mut g) => {
             let n = g.len();
@@ -362,6 +364,42 @@ macro_rules! pair {
 pair!(c_dev, d_dev, RC_DEV, RD_DEV, "vkGetDeviceProcAddr");
 pair!(c_inst, d_inst, RC_INST, RD_INST, "vkGetInstanceProcAddr");
 
+// What Streamline shows and submits, for uikeep.rs (the UI on DLSS FG's generated frames).
+static R_PRESENT: AtomicUsize = AtomicUsize::new(0);
+static R_SUBMIT2: AtomicUsize = AtomicUsize::new(0);
+static R_IMAGES: AtomicUsize = AtomicUsize::new(0);
+static R_QUEUE: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "system" fn r_present(queue: usize, info: *const c_void) -> i32 {
+    uikeep::real_present(queue, info);
+    // SAFETY: the real function (stored before the wrapper is handed out), the caller's arguments.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(R_PRESENT.load(SeqCst))(queue, info) }
+}
+unsafe extern "system" fn r_submit2(queue: usize, n: u32, infos: *const c_void, fence: u64) -> i32 {
+    uikeep::on_submit(n, infos);
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32, *const c_void, u64) -> i32>(R_SUBMIT2.load(SeqCst))(queue, n, infos, fence) }
+}
+unsafe extern "system" fn r_images(dev: usize, sc: u64, count: *mut u32, images: *mut u64) -> i32 {
+    // SAFETY: as above.
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u64, *mut u32, *mut u64) -> i32>(R_IMAGES.load(SeqCst))(dev, sc, count, images) };
+    if r == 0 && !images.is_null() {
+        let _ = catch_unwind(|| {
+            let mut n = [0u8; 4];
+            if safe_read(count as usize, &mut n) {
+                let n = u32::from_le_bytes(n).min(16) as usize;
+                let list: Vec<u64> = (0..n).filter_map(|k| safe_read_u64(images as usize + k * 8)).collect();
+                uikeep::real_images(sc, &list);
+            }
+        });
+    }
+    r
+}
+unsafe extern "system" fn r_queue(dev: usize, family: u32, index: u32, out: *mut usize) {
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32, u32, *mut usize)>(R_QUEUE.load(SeqCst))(dev, family, index, out) };
+    let _ = catch_unwind(|| uikeep::note_queue(safe_read_u64(out as usize).unwrap_or(0) as usize, family));
+}
+
 /// Wraps the result of a non-game lookup (Streamline / FidelityFX asking the real loader).
 /// `instance_path` = it came from vkGetInstanceProcAddr. Anything else is returned unchanged.
 pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usize {
@@ -376,6 +414,10 @@ pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usi
             (b"vkDestroySwapchainKHR", false) => (&RD_DEV, d_dev as *const () as usize),
             (b"vkCreateSwapchainKHR", true) => (&RC_INST, c_inst as *const () as usize),
             (b"vkDestroySwapchainKHR", true) => (&RD_INST, d_inst as *const () as usize),
+            (b"vkQueuePresentKHR", false) => (&R_PRESENT, r_present as *const () as usize),
+            (b"vkQueueSubmit2", false) => (&R_SUBMIT2, r_submit2 as *const () as usize),
+            (b"vkGetSwapchainImagesKHR", false) => (&R_IMAGES, r_images as *const () as usize),
+            (b"vkGetDeviceQueue", false) => (&R_QUEUE, r_queue as *const () as usize),
             (b"vkEnumerateDeviceExtensionProperties", true) => return crate::metering::wrap(real),
             _ => return real,
         };

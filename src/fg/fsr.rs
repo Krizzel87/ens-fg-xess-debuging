@@ -608,7 +608,10 @@ fn can_make_chain() -> bool {
     available() && game_queue_family().is_some()
 }
 fn game_queue_family() -> Option<u32> {
-    let q = GAME_QUEUE.load(Relaxed);
+    family_of(GAME_QUEUE.load(Relaxed))
+}
+/// Family of a queue the game got.
+pub fn family_of(q: usize) -> Option<u32> {
     if q == 0 {
         return None;
     }

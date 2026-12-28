@@ -8,6 +8,10 @@ edition = "2021"
 name = "vulkan_1"
 crate-type = ["cdylib"]
 
+[features]
+# exports for the off-screen DLSS FG test (src/fg/testhooks.rs); never in a release
+testhooks = []
+
 [dependencies]
 
 [profile.release]

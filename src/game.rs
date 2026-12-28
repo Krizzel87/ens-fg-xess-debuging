@@ -34,7 +34,6 @@ static O_UPS: AtomicUsize = AtomicUsize::new(0);
 static O_AA: AtomicUsize = AtomicUsize::new(0);
 static O_VSYNC: AtomicUsize = AtomicUsize::new(0);
 static O_REFLEX: AtomicUsize = AtomicUsize::new(0);
-static O_SETTINGS: AtomicUsize = AtomicUsize::new(0);
 
 /// Resolved at install: generic u32 list widget bool(UiList*, u32*) (= the VSync call's callee)
 static LIST_WIDGET: AtomicUsize = AtomicUsize::new(0);
@@ -73,7 +72,6 @@ pub fn install() {
             ("menu-antialiasing", site(&l.aa), h_aa as *const () as usize, &O_AA, None),
             ("menu-vsync", site(&l.vsync), h_vsync as *const () as usize, &O_VSYNC, None),
         ];
-        sites.push(("menu-settings", site(&l.settings), h_settings as *const () as usize, &O_SETTINGS, None));
         if let Some(s) = &l.reflex {
             sites.push(("menu-reflex", site(s), h_reflex as *const () as usize, &O_REFLEX, None));
         }
@@ -84,7 +82,7 @@ pub fn install() {
                 LIST_WIDGET.store(t, SeqCst);
             }
         }
-        let mut ok = [false; 6];
+        let mut ok = [false; 5];
         for (i, (name, (site, expect), hook, orig, per_frame)) in sites.into_iter().enumerate() {
             let Some(site) = site else {
                 log(&format!("GAME HOOKS: {name}: code not found on this build -> feature off"));
@@ -99,8 +97,8 @@ pub fn install() {
         STANDALONE.store(ok[0] && ok[1], SeqCst);
         MENU_OK.store(menu_ok, SeqCst);
         log(&format!(
-            "GAME HOOKS: camera={} inputs={} menu={} vsync-lock={} settings-screen={} reflex-row={} (settings root {:#x}, list widget {:#x}, empty text {:#x})",
-            ok[0], ok[1], menu_ok, ok[3], ok[4], ok[5], SETTINGS_ROOT.load(SeqCst), LIST_WIDGET.load(SeqCst), EMPTY_STR.load(SeqCst)
+            "GAME HOOKS: camera={} inputs={} menu={} vsync-lock={} reflex-row={} (settings root {:#x}, list widget {:#x}, empty text {:#x})",
+            ok[0], ok[1], menu_ok, ok[3], ok[4], SETTINGS_ROOT.load(SeqCst), LIST_WIDGET.load(SeqCst), EMPTY_STR.load(SeqCst)
         ));
         crate::dlss::install(build);
     });
@@ -339,7 +337,7 @@ fn fg_desc(dlss: bool, fsr: bool, xess: bool, unlocker: bool) -> &'static [u8] {
     let up_to = |max: u32| if max > 2 { format!("2x to {max}x") } else { "2x".into() };
     let mut t = String::from("Generates extra frames between rendered ones for smoother motion.");
     if dlss {
-        t += &format!("\nDLSS FG: NVIDIA DLSS Frame Generation, {}.{} Pauses while the settings are open.", up_to(dlss_max), if fsr || xess { " Best quality." } else { "" });
+        t += &format!("\nDLSS FG: NVIDIA DLSS Frame Generation, {}.{}", up_to(dlss_max), if fsr || xess { " Best quality." } else { "" });
     }
     if fsr {
         t += "\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
@@ -464,23 +462,6 @@ fn draw_fg_rows(aa: usize) {
             }
         }
     }
-}
-
-/// Frame the settings screen was last drawn in (MAX = not yet).
-static SETTINGS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The settings screen is open, on any tab (it stays "open" for 10 frames after the last one drawn).
-pub fn settings_open() -> bool {
-    drawn_lately(SETTINGS_FRAME.load(Relaxed), fg::diag::frame())
-}
-fn drawn_lately(at: u64, now: u64) -> bool {
-    at != u64::MAX && now.saturating_sub(at) <= 10
-}
-unsafe extern "system" fn h_settings() -> usize {
-    SETTINGS_FRAME.store(fg::diag::frame(), Relaxed);
-    type F = unsafe extern "system" fn() -> usize;
-    // SAFETY: the game's settings screen (or another mod's hook on it), which takes no arguments;
-    // its result is returned as is.
-    unsafe { std::mem::transmute::<usize, F>(O_SETTINGS.load(Acquire))() }
 }
 
 unsafe extern "system" fn h_aa(aa: usize, value: usize) -> usize {

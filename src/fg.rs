@@ -27,6 +27,9 @@ mod hud;
 pub mod realsc;
 mod reflex;
 pub mod overlay;
+mod uikeep;
+#[cfg(feature = "testhooks")]
+mod testhooks;
 
 // ------------------------------------------------------------------ config
 pub struct FgCfg {
@@ -474,13 +477,13 @@ fn wanted_flags(fr: &Frame, frames: u32) -> u32 {
     option_flags(tagged && !mfg::unverified(frames), true)
 }
 fn option_flags(menu_detection: bool, keep: bool) -> u32 {
+    #[cfg(feature = "testhooks")]
+    let keep = keep || std::env::var_os("ENS_ONLY_GENERATED").is_some();
+    #[cfg(feature = "testhooks")]
+    if std::env::var_os("ENS_ONLY_GENERATED").is_some() {
+        return 1 | FLAG_RETAIN;
+    }
     (if menu_detection { FLAG_MENU_DETECTION } else { 0 }) | (if keep { FLAG_RETAIN } else { 0 })
-}
-
-/// Pause DLSS FG for the settings screen? Only once it is loaded and has run its first frames
-/// (`check_in` = frames until its state is looked at), and not during the unlocker's check.
-fn settings_pause(open: bool, kept: bool, frames: u32, check_in: u32, checking: bool) -> bool {
-    open && !checking && (kept || (frames > 0 && check_in == 0))
 }
 
 /// What to send Streamline this frame: Some((generated frames, keep)) or None (nothing new).
@@ -583,6 +586,8 @@ fn note_streamline_present() {
 /// still exist: the game closes NGX before its device, and Streamline would then release a
 /// feature that is gone. Only called when no frame is in flight on the game's side.
 fn release_dlssg(why: &str) {
+    uikeep::set_on(false);
+    uikeep::release();
     let Ok(mut g) = FRAME.lock() else { return };
     let Some(fr) = g.as_mut().filter(|fr| fr.loaded) else { return };
     if SL_DOWN.load(SeqCst) || crate::DEVICE.load(SeqCst) == 0 {
@@ -1135,13 +1140,7 @@ fn pre_present() {
         // never while the FidelityFX swap-chain is still the game's (switching FSR -> DLSS):
         // Streamline does not present it, and the re-create right after switches DLSS-G off again
         let ready = fr.eval_streak >= 3 && fr.resume_wait == 0 && fr.tags_set > 0 && !fsr::active();
-        // Streamline moves the UI from one frame to the next as well and guesses wrong in a
-        // scrolling list, with or without the hud-less / UI images: DLSS FG pauses while the
-        // settings are open (NVIDIA's guide asks for that in menus). It has run before, so it is
-        // loaded and closing the settings does not stutter.
-        let settings = settings_pause(crate::game::settings_open(), fr.kept, fr.cur_frames, fr.state_check_in, mfg::checking());
-        let miss = miss.or_else(|| (settings && ready && want > 0).then_some(diag::Miss::Settings));
-        let should = if ready && !settings { want } else { 0 };
+        let should = if ready { want } else { 0 };
         // FSR FG: same gating (inputs every frame, not right after a swap-chain re-creation)
         let fsr_on = effective_backend() == 2 && fsr::active() && fr.eval_streak >= 3 && fr.resume_wait == 0;
         fsr::set_generate(fsr_on);
@@ -1182,6 +1181,7 @@ fn pre_present() {
         if fr.cur_frames > 0 && fr.n % 3600 == 0 {
             log_state(fr, s);
         }
+        uikeep::set_on(fr.cur_frames > 0);
         marker(fr, s, PCL_PRESENT_START);
     });
 }
@@ -1201,7 +1201,11 @@ fn post_present() {
             return;
         }
         reflex::sync(s);
-        if let Some(f) = s.sleep.filter(|_| reflex::mod_drives()) {
+        #[cfg(feature = "testhooks")]
+        let no_sleep = std::env::var_os("ENS_NO_SLEEP").is_some();
+        #[cfg(not(feature = "testhooks"))]
+        let no_sleep = false;
+        if let Some(f) = s.sleep.filter(|_| reflex::mod_drives() && !no_sleep) {
             // SAFETY: valid token; documented signature.
             let t = std::time::Instant::now();
             let r = in_sl(|| unsafe { f(fr.token) });
@@ -1388,9 +1392,7 @@ pub(crate) fn xefg_release_window(dev: usize, old: u64, alloc: *const c_void) {
     }
     release_dlssg("switch to XeSS FG");
     if old != 0 && !is_dead(old) {
-        if let Ok(mut g) = DEAD.lock() {
-            g.push(old);
-        }
+        dead_add(old);
         live_remove(old);
         if !old_ffx {
             let prev = DEFERRED.lock().ok().and_then(|mut g| g.replace(Deferred { sc: old, dev, alloc: alloc as usize }));
@@ -1644,8 +1646,10 @@ unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
         if let Ok(mut g) = LIVE_SC.lock() {
             g.clear();
         }
-        if let Ok(mut g) = DEAD.lock() {
-            g.clear();
+        for l in [&DEAD, &OWED] {
+            if let Ok(mut g) = l.lock() {
+                g.clear();
+            }
         }
         realsc::forget_device(dev);
     });
@@ -1688,6 +1692,7 @@ unsafe extern "system" fn w_present(queue: usize, info: *const c_void) -> i32 {
         }
     } else {
         through_sl = true;
+        let _in = uikeep::game_present(queue, info);
         // SAFETY: Streamline's vkQueuePresentKHR (non-zero: stored before the wrapper is handed out).
         unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(orig(W_PRESENT))(queue, info) }
     };
@@ -1719,16 +1724,37 @@ fn dead_take(sc: u64) -> bool {
 fn is_dead(sc: u64) -> bool {
     sc != 0 && DEAD.lock().map(|g| g.contains(&sc)).unwrap_or(false)
 }
-/// A new swap-chain got this handle value (drivers reuse them): an older DEAD entry with the
-/// same value would make the game's later destroy of the NEW one a no-op (window stays busy).
-fn dead_forget(h: u64) {
+fn dead_add(sc: u64) {
     if let Ok(mut g) = DEAD.lock() {
-        let n = g.len();
-        g.retain(|&x| x != h);
-        if g.len() != n {
-            log(&format!("FG: new swap-chain {h:#x} reuses the handle value of one we destroyed earlier: tracking reset"));
+        if sc != 0 && !g.contains(&sc) {
+            g.push(sc);
         }
     }
+}
+/// Handle values the game will destroy once more for an OLD swap-chain although a new one has the
+/// same value by now. The game creates the new swap-chain (naming the old one) and then destroys
+/// the old one: that destroy must not hit the new one (crash on a window resize with FSR FG).
+static OWED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+fn owed_take(sc: u64) -> bool {
+    let Ok(mut g) = OWED.lock() else { return false };
+    g.iter().position(|d| *d == sc).map(|i| g.remove(i)).is_some()
+}
+/// A new swap-chain got the handle value `h` (values are reused): it is alive, whatever DEAD says
+/// about an earlier one. `named_old` = the one the game's create replaces and destroys next.
+fn dead_reused(h: u64, named_old: u64) {
+    if !dead_take(h) {
+        return;
+    }
+    let owed = h == named_old;
+    if let (true, Ok(mut g)) = (owed, OWED.lock()) {
+        if !g.contains(&h) {
+            g.push(h);
+        }
+    }
+    log(&format!(
+        "FG: new swap-chain {h:#x} reuses the handle value of one we destroyed earlier{}",
+        if owed { ": the game's destroy of the old one, due next, will be ignored" } else { "" }
+    ));
 }
 /// The game used a swap-chain we already destroyed: answered without reaching the driver.
 fn note_dead_use(what: &str, sc: u64) {
@@ -1854,6 +1880,7 @@ unsafe extern "system" fn w_get_images(dev: usize, sc: u64, count: *mut u32, ima
             let n = safe_read_u64(count as usize).map(|v| v as u32).unwrap_or(0).min(16) as usize;
             let imgs: Vec<u64> = (0..n).filter_map(|k| safe_read_u64(images as usize + k * 8)).collect();
             hud::note_backbuffers(&imgs);
+            uikeep::note_backbuffers(&imgs);
         });
     }
     r
@@ -1882,9 +1909,7 @@ fn destroy_leftovers(dev: usize, alloc: *const c_void, why: &str) {
         // a swap-chain the game created and no longer presents to (it is re-creating its
         // swap-chain; GPU idle). Streamline's own state only refers to the current swap-chain.
         let done = sl_destroy_sc(dev, h, alloc);
-        if let Ok(mut g) = DEAD.lock() {
-            g.push(h);
-        }
+        dead_add(h);
         if done {
             log(&format!("FG: destroyed the leftover swap-chain {h:#x} ({why})"));
         }
@@ -1981,6 +2006,10 @@ unsafe extern "system" fn w_destroy_surface(instance: usize, surface: u64, alloc
 }
 
 unsafe extern "system" fn w_destroy_swapchain(dev: usize, sc: u64, alloc: *const c_void) {
+    if sc != 0 && catch_unwind(|| owed_take(sc)).unwrap_or(false) {
+        log(&format!("FG: the game destroys the old swap-chain {sc:#x}, already gone; the new one with the same handle value stays"));
+        return;
+    }
     if sc != 0 {
         let known = LIVE_SC.lock().map(|g| g.contains(&sc)).unwrap_or(false);
         if known {
@@ -2224,6 +2253,8 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     let mut copy = [0u64; 13];
     let mut ci_used = ci;
     let mut added_dst = false;
+    // the swap-chain the game replaces (it destroys it right after this create)
+    let mut named_old = 0u64;
     // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
     let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
     if safe_read(ci as usize, bytes) && u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000 {
@@ -2235,6 +2266,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         }
         // an oldSwapchain we already destroyed for the game must not reach Streamline / the driver
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        named_old = old;
         if is_dead(old) {
             bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
             ci_used = copy.as_ptr() as *const c_void;
@@ -2290,9 +2322,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                 if !old_ffx {
                     holder = Some(Deferred { sc: old, dev, alloc: alloc as usize });
                 }
-                if let Ok(mut g) = DEAD.lock() {
-                    g.push(old);
-                }
+                dead_add(old);
                 live_remove(old);
             }
             if let Some(d) = take_deferred() {
@@ -2362,7 +2392,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                     }
                 }
                 if let Some(h) = made {
-                    dead_forget(h);
+                    dead_reused(h, named_old);
                     if !out.is_null() {
                         // SAFETY: the game's output pointer for the new swap-chain handle.
                         unsafe { out.write_unaligned(h) };
@@ -2523,7 +2553,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         // SAFETY: the output pointer Streamline just wrote.
         let h = unsafe { out.read_unaligned() };
         let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
-        dead_forget(h);
+        dead_reused(h, named_old);
         reflex::new_swapchain();
         if let Ok(mut g) = LIVE_SC.lock() {
             if h != 0 && !g.contains(&h) {
@@ -2550,6 +2580,7 @@ fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u64, w: u32, 
     if fsr::active() || crate::xefg::owns_output() {
         return; // FidelityFX / XeFG take the hud-less image at present, Streamline is idle
     }
+    uikeep::note_hud(hudless.view, hudless.layout, ui_view, w, h);
     let ui_info = if ui_img == 0 { None } else { IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ui_img).copied())) };
     with_frame(|fr, s| {
         if !ensure_token(fr, s) {
@@ -2879,13 +2910,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_screen_pauses_dlss_fg() {
-        assert!(settings_pause(true, false, 1, 0, false));
-        assert!(settings_pause(true, true, 0, 0, false)); // stays paused
-        assert!(!settings_pause(true, false, 0, 0, false)); // switched on in there: loads first
-        assert!(!settings_pause(true, false, 1, 12, false));
-        assert!(!settings_pause(true, false, 1, 0, true));
-        assert!(!settings_pause(false, true, 0, 0, false));
+    fn reused_handle_value() {
+        // the game's create names 0x51 and gets 0x51 again: one destroy is for the old one
+        dead_add(0x51);
+        dead_add(0x51);
+        dead_reused(0x51, 0x51);
+        assert!(!is_dead(0x51));
+        assert!(owed_take(0x51));
+        assert!(!owed_take(0x51));
+        assert!(!dead_take(0x51));
+        // an older one the game does not destroy any more: nothing is ignored
+        dead_add(0x52);
+        dead_reused(0x52, 0x53);
+        assert!(!is_dead(0x52) && !owed_take(0x52));
+        dead_reused(0x54, 0x54);
+        assert!(!owed_take(0x54));
     }
     #[test]
     fn menu_pauses_and_settings_release() {
