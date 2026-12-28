@@ -97,6 +97,8 @@ ENSXEFG_API int   ensx_state(void);
 ENSXEFG_API int   ensx_max_interpolated(void);
 // Images the last present put on the screen: 1 = the rendered one only, 2 = with one generated, ...
 ENSXEFG_API int   ensx_last_shown(void);
+// XeLL-Limit in ausgegebenen Bildern je Sekunde (0 = keins, sonst 20 bis 1000); jederzeit aenderbar.
+ENSXEFG_API void  ensx_set_limit(uint32_t fps);
 
 #ifdef __cplusplus
 }

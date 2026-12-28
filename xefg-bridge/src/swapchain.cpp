@@ -76,7 +76,6 @@ struct Slot {
     VkBuffer depthBuffer{};  // Zwischenstation: D32 laesst sich nicht direkt in R32 kopieren
     VkDeviceMemory depthMemory{};
     uint32_t depthW{}, depthH{}, motionW{}, motionH{};
-    bool hasData{};          // in diesem Bild gefuellt
 };
 
 struct Swap {
@@ -110,6 +109,7 @@ struct State {
     uint64_t nextHandle{0xE5F0000000000001ull};  // the top 16 bits are HANDLE_TAG in ens-fg's xefg.rs
     uint64_t presented{};
     bool fgFailed{};   // XeFG ging nicht: bis zum Ende ohne
+    int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
     bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
 };
 
@@ -125,6 +125,7 @@ void set_current(std::shared_ptr<ensx::Xefg> fg) {
     std::lock_guard<std::mutex> l(g_currentMx);
     g_current.swap(fg);
 }
+std::atomic<uint32_t> g_limit{0};  // gewuenschtes Bildraten-Limit (ensx_set_limit)
 
 State& S() {
     static State* s = new State;  // nie zerstoert: kein Aufraeumen beim Prozessende
@@ -197,7 +198,9 @@ struct PresentThread {
     std::mutex mx;
     std::condition_variable cv;
     Job job{};
-    bool busy{}, failed{}, started{};
+    enum Result { None, Ok, Failed };
+    Result last{None};  // of the last Present, until take_result() asks
+    bool busy{}, started{};
 
     void post(const Job& j) {
         std::unique_lock<std::mutex> l(mx);
@@ -213,7 +216,7 @@ struct PresentThread {
                 l.unlock();
                 const bool ok = d3d_present(*j.p, *j.sw, *j.slot, j.vkValue, j.doneValue, j.id, j.hasData ? &j.data : nullptr);
                 l.lock();
-                failed = failed || !ok;
+                last = ok ? Ok : Failed;
                 return;
             }
             SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
@@ -228,11 +231,11 @@ struct PresentThread {
         std::unique_lock<std::mutex> l(mx);
         cv.wait(l, [this] { return !busy; });
     }
-    // drain(), and: did a Present fail since the last call?
-    bool take_failure() {
+    // drain(), and how the last Present went (None: there was none since the last call)
+    Result take_result() {
         std::unique_lock<std::mutex> l(mx);
         cv.wait(l, [this] { return !busy; });
-        return std::exchange(failed, false);
+        return std::exchange(last, None);
     }
     [[noreturn]] void loop() {
         std::unique_lock<std::mutex> l(mx);
@@ -242,7 +245,7 @@ struct PresentThread {
             l.unlock();
             const bool ok = d3d_present(*j.p, *j.sw, *j.slot, j.vkValue, j.doneValue, j.id, j.hasData ? &j.data : nullptr);
             l.lock();
-            failed = failed || !ok;
+            last = ok ? Ok : Failed;
             busy = false;
             cv.notify_all();
         }
@@ -252,6 +255,31 @@ struct PresentThread {
 PresentThread& present_thread() {
     static PresentThread* t = new PresentThread;
     return *t;
+}
+
+// After a failed Present: what the game is told. Rebuilding does not help when the device is lost;
+// after 3 failures in a row the next swap-chain is made without XeFG.
+VkResult present_failed() {
+    State& s = S();
+    const HRESULT reason = static_cast<ID3D12Device*>(ensx_d3d12_device(s.bridge))->GetDeviceRemovedReason();
+    if (FAILED(reason)) {
+        logf("D3D12-Geraet verloren 0x%08lx", static_cast<unsigned long>(reason));
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (s.presenter && s.presenter->fg && !s.fgFailed && ++s.fgErrors >= 3) {
+        s.fgFailed = true;
+        logf("XeFG faellt aus: ab jetzt Ausgabe ohne Zwischenbilder");
+    }
+    return VK_ERROR_OUT_OF_DATE_KHR;
+}
+
+// The present thread's result is known one frame later. True: it failed, `result` says how.
+bool last_present_failed(VkResult& result) {
+    const auto last = present_thread().take_result();
+    if (last == PresentThread::Ok) S().fgErrors = 0;
+    if (last != PresentThread::Failed) return false;
+    result = present_failed();
+    return true;
 }
 
 void wait_presenter_idle() {
@@ -387,12 +415,13 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     auto* d3d = static_cast<ID3D12Device*>(ensx_d3d12_device(s.bridge));
     auto* queue = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(s.bridge));
     const UINT buffers = 3;
+    VkResult old = VK_SUCCESS;
+    last_present_failed(old);  // counts for the decision below; a lost device fails further down
     // XeFG kann kein scRGB (FP16)
     const bool wantFg = s.init.frame && s.init.interpolated && !s.fgFailed &&
                         fmt != DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (s.presenter) {
         wait_presenter_idle();
-        present_thread().take_failure();  // was about the old swap-chain
         if (s.presenter->fg) s.presenter->fg->disable();
         if (s.presenter->hwnd != hwnd || (s.presenter->fg != nullptr) != wantFg) {
             set_current(nullptr);
@@ -470,6 +499,7 @@ PFN_vkCreateSwapchainKHR n_createSwapchain;
 PFN_vkDestroySwapchainKHR n_destroySwapchain;
 PFN_vkGetSwapchainImagesKHR n_getImages;
 PFN_vkAcquireNextImageKHR n_acquire;
+PFN_vkAcquireNextImage2KHR n_acquire2;
 PFN_vkQueuePresentKHR n_present;
 PFN_vkSetHdrMetadataEXT n_setHdr;
 PFN_vkWaitForPresentKHR n_waitPresent;
@@ -669,6 +699,16 @@ VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64
     return n_acquire(dev, sc, timeout, semaphore, fence, index);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL h_acquire2(VkDevice dev, const VkAcquireNextImageInfoKHR* info, uint32_t* index) {
+    bool ours;
+    {
+        std::lock_guard<std::mutex> l(S().mx);
+        ours = info && find(info->swapchain) != nullptr;
+    }
+    if (ours) return h_acquire(dev, info->swapchain, info->timeout, info->semaphore, info->fence, index);
+    return n_acquire2(dev, info, index);
+}
+
 void barrier(VkCommandBuffer cmd, VkImage image, uint32_t layers, VkImageLayout from, VkImageLayout to,
              VkAccessFlags src, VkAccessFlags dst, uint32_t srcFamily = VK_QUEUE_FAMILY_IGNORED,
              uint32_t dstFamily = VK_QUEUE_FAMILY_IGNORED, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -824,8 +864,20 @@ bool fetch_data(const Swap& sw, Slot& t, EnsxFrame& f) {
         logf("Tiefe/Bewegung nicht kopierbar: keine Zwischenbilder");
         return false;
     }
-    // Bild ohne HUD: nur wenn es zum Ausgabeformat passt
-    if (f.hudless && (f.hudlessFormat != sw.format || f.hudlessLayout == VK_IMAGE_LAYOUT_UNDEFINED)) f.hudless = VK_NULL_HANDLE;
+    // Bild ohne HUD: nur wenn es zum Ausgabeformat passt. Jeden Wechsel ins Log, sonst fehlt es unbemerkt.
+    const bool unfit = f.hudless && (f.hudlessFormat != sw.format || f.hudlessLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+    const int hudState = !f.hudless ? 1 : unfit ? 2 : 0;
+    static int lastHudState = 0, hudLines = 0;
+    if (hudState != lastHudState && hudLines < 40) {
+        ++hudLines;
+        const auto frame = static_cast<unsigned long long>(s.presented);
+        if (hudState == 1) logf("Bild ohne HUD fehlt: ens-fg liefert keins (Bild %llu)", frame);
+        else if (hudState == 2) logf("Bild ohne HUD verworfen: VkFormat %d, Ausgabe %d, Layout %d (Bild %llu)",
+                                     f.hudlessFormat, sw.format, f.hudlessLayout, frame);
+        else logf("Bild ohne HUD wieder da (Bild %llu)", frame);
+    }
+    lastHudState = hudState;
+    if (unfit) f.hudless = VK_NULL_HANDLE;
     if (f.hudless && !t.hud.image &&
         ensx_create_image(s.bridge, sw.width, sw.height, sw.format, 0, &t.hud) != 0) {
         static int n = 0;
@@ -943,11 +995,17 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
                 result = VK_ERROR_OUT_OF_DATE_KHR;
 
             // The previous frame is out, and what the present thread used is free from here on.
-            if (present_thread().take_failure()) result = VK_ERROR_OUT_OF_DATE_KHR;
+            last_present_failed(result);
 
             auto family = s.queues.find(queue);
             EnsxFrame frame{};
             bool data = result == VK_SUCCESS && fetch_data(*sw, sw->slots[i], frame);
+            // nach fetch_data: ens-fg hat dort das Limit gesetzt. XeLL will dabei eine ruhende GPU.
+            const uint32_t limit = g_limit.load();
+            if (result == VK_SUCCESS && s.presenter->fg && s.presenter->fg->limit() != limit) {
+                wait_presenter_idle();
+                s.presenter->fg->setLimit(limit);
+            }
             if (result == VK_SUCCESS &&
                 (family == s.queues.end() || !record_copy(*sw, sw->slots[i], family->second, data ? &frame : nullptr))) {
                 static int n = 0;
@@ -992,7 +1050,9 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
                 if (p.ownThread)
                     present_thread().post({&p, sw, &slot, value, slot.done, id, data, frame});
                 else if (!d3d_present(p, *sw, slot, value, slot.done, id, data ? &frame : nullptr))
-                    result = VK_ERROR_OUT_OF_DATE_KHR;
+                    result = present_failed();
+                else
+                    s.fgErrors = 0;
                 if (result == VK_SUCCESS && (++s.presented == 1 || s.presented == 600))
                     logf("%llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
             }
@@ -1055,6 +1115,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
             s.ready = false;
             s.tookOver = false;
             s.queues.clear();
+            s.lastPresentQueue = VK_NULL_HANDLE;
         }
     }
     n_destroyDevice(dev, a);
@@ -1070,7 +1131,7 @@ void ensx_present_init(const EnsxInit* init) {
     if (!init || s.ready) return;
     s.init = *init;
     s.ready = true;
-    logf("Stufe 3: D3D12-Ausgabe eingeschaltet (xefg_present=1), Zwischenbilder %u, Acquire-Queue %s",
+    logf("D3D12-Ausgabe eingeschaltet (xefg_present=1), Zwischenbilder %u, Acquire-Queue %s",
          init->interpolated, init->acquireQueue ? "eigene" : "vom Spiel");
 }
 
@@ -1090,6 +1151,7 @@ void* ensx_hook(const char* name, void* next) {
     HOOK(vkDestroySwapchainKHR, n_destroySwapchain, h_destroySwapchain)
     HOOK(vkGetSwapchainImagesKHR, n_getImages, h_getImages)
     HOOK(vkAcquireNextImageKHR, n_acquire, h_acquire)
+    HOOK(vkAcquireNextImage2KHR, n_acquire2, h_acquire2)
     HOOK(vkQueuePresentKHR, n_present, h_present)
     HOOK(vkSetHdrMetadataEXT, n_setHdr, h_setHdr)
     HOOK(vkWaitForPresentKHR, n_waitPresent, h_waitPresent)
@@ -1104,5 +1166,6 @@ void* ensx_hook(const char* name, void* next) {
 int ensx_state(void) { return g_state.load(); }
 int ensx_max_interpolated(void) { return g_maxInterpolated.load(); }
 int ensx_last_shown(void) { return g_shown.load(); }
+void ensx_set_limit(uint32_t fps) { g_limit = fps; }
 
 } // extern "C"
