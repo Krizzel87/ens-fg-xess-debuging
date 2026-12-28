@@ -26,6 +26,8 @@ public:
     void submitEnd();
     // Vor Present: Daten markieren (frame = nullptr: fuer dieses Bild keine).
     uint32_t maxInterpolated() const;
+    uint32_t limit() const;          // zuletzt gesetzter Wunsch
+    void setLimit(uint32_t fps);     // ausgegebene Bilder je Sekunde, 0 = keins; GPU muss fertig sein
     void beforePresent(const EnsxFrame* frame, ID3D12Resource* depth, ID3D12Resource* motion,
                        ID3D12Resource* hudless, uint32_t width, uint32_t height);
     void afterPresent();

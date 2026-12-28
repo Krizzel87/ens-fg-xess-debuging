@@ -317,6 +317,7 @@ const LIST_SIZE: usize = 0x1000; // game struct is 0xc48 bytes; extra room is ha
 static FG_LIST: OnceLock<usize> = OnceLock::new();
 static MODE_LIST: OnceLock<usize> = OnceLock::new();
 static UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
+static LIMIT_LIST: OnceLock<usize> = OnceLock::new();
 static MENU_LOGGED: AtomicU32 = AtomicU32::new(0);
 
 fn leaked_list(cell: &OnceLock<usize>) -> usize {
@@ -332,6 +333,8 @@ const FG_DESC_NONE: &[u8] = b"Frame generation is not available on this graphics
 const FG_DESC_BOTH_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x. Best quality.\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
 const FG_DESC_DLSS_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x.";
 const MODE_DESC: &[u8] = b"Frames shown per rendered frame. Higher is smoother but adds a little latency and needs a high refresh rate display.";
+
+const LIMIT_DESC: &[u8] = b"Most frames shown per second, generated ones included (Intel XeLL). The rate reached can be somewhat lower. Low limits add input delay.";
 
 /// Draws one list row with the game's own widget: `entries` (value, name) into the leaked list
 /// buffer `l`, styled like the Anti-Aliasing row (`aa`). Returns the value after the user's input.
@@ -423,6 +426,19 @@ fn draw_fg_rows(aa: usize) {
             if v != cur {
                 log(&format!("MENU: Frame Generation Mode -> {v}x"));
                 fg::request_mult(v);
+            }
+        }
+        if crate::xefg::has_limit() {
+            let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS")];
+            let cur = fg::xess_limit();
+            if !limits.iter().any(|(v, _)| *v == cur) {
+                limits.push((cur, b"Custom (ini)"));
+            }
+            if let Some(v) = draw_list(leaked_list(&LIMIT_LIST), aa, &limits, b"XeLL Frame Limit", LIMIT_DESC, true, cur) {
+                if v != cur {
+                    log(&format!("MENU: XeLL Frame Limit -> {v}"));
+                    fg::request_limit(v);
+                }
             }
         }
     }

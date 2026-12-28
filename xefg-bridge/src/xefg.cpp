@@ -62,6 +62,8 @@ struct Xefg::Impl {
     xell_context_handle_t xell{};
     xefg_swapchain_handle_t fg{};
     uint32_t interpolated{1};
+    uint32_t limit{};         // Bildraten-Limit, wie zuletzt verlangt
+    int limitLines{};
     uint32_t maxInterpolated{1};
     uint32_t id{1};           // Bildnummer fuer XeLL und XeFG, gleich
     uint32_t tagged{};        // Bilder mit Daten in Folge
@@ -71,6 +73,7 @@ struct Xefg::Impl {
     int errors{};
     uint64_t rendered{}, output{}, withData{}, withHud{};
     uint64_t lastRendered{};  // fuer die Bildrate seit der letzten Meldung
+    uint64_t lastOutput{};
     ULONGLONG since{};
     LARGE_INTEGER last{}, freq{};  // GetTickCount64 ist fuer Bildzeiten zu grob (10-16 ms)
     int shown{};                   // Diagnosezeilen zu den Bilddaten
@@ -166,9 +169,29 @@ bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
     s.ready = true;
     s.since = GetTickCount64();
     say(s.log, "XeFG-Swapchain bereit, %u Zwischenbild(er) je Bild", s.interpolated);
-    s.xellSleep(s.xell, s.id);
+    s.check("xellSleep", s.xellSleep(s.xell, s.id));
     s.marker(XELL_SIMULATION_START);
     return true;
+}
+
+uint32_t Xefg::limit() const { return p->limit; }
+
+void Xefg::setLimit(uint32_t fps) {
+    Impl& s = *p;
+    if (!s.ready) return;
+    s.limit = fps;
+    const bool valid = fps >= 20 && fps <= 1000;
+    xell_sleep_params_t sleep{};
+    sleep.bLowLatencyMode = 1;
+    // XeLL zaehlt die Zwischenbilder selbst mit: der Wert gilt fuer die ausgegebenen Bilder
+    sleep.minimumIntervalUs = valid ? 1000000u / fps : 0;
+    const int r = s.xellSetSleepMode(s.xell, &sleep);
+    s.check("xellSetSleepMode", r);
+    if (s.limitLines >= 40) return;
+    ++s.limitLines;
+    if (valid) say(s.log, "Bildraten-Limit %u/s (rc %d)", fps, r);
+    else if (fps) say(s.log, "Bildraten-Limit %u ignoriert (erlaubt: 20 bis 1000)", fps);
+    else say(s.log, "Bildraten-Limit aus (rc %d)", r);
 }
 
 void Xefg::disable() {
@@ -277,12 +300,13 @@ void Xefg::afterPresent() {
     if (s.rendered == 1 || s.rendered == 120 || s.rendered % 600 == 0) {
         const ULONGLONG now = GetTickCount64();
         const double sec = (now - s.since) / 1000.0;
-        say(s.log, "Stand: %llu Bilder vom Spiel, %llu ausgegeben, %llu mit Tiefe/Bewegung, %llu ohne HUD, %.1f Spielbilder/s",
+        say(s.log, "Stand: %llu Bilder vom Spiel, %llu ausgegeben, %llu mit Tiefe/Bewegung, %llu ohne HUD, %.1f Spielbilder/s, %.1f ausgegeben/s",
             static_cast<unsigned long long>(s.rendered), static_cast<unsigned long long>(s.output),
             static_cast<unsigned long long>(s.withData), static_cast<unsigned long long>(s.withHud),
-            sec > 0 ? (s.rendered - s.lastRendered) / sec : 0.0);
+            sec > 0 ? (s.rendered - s.lastRendered) / sec : 0.0, sec > 0 ? (s.output - s.lastOutput) / sec : 0.0);
         s.since = now;
         s.lastRendered = s.rendered;
+        s.lastOutput = s.output;
     }
 }
 
@@ -290,7 +314,7 @@ void Xefg::pace() {
     Impl& s = *p;
     if (!s.ready) return;
     ++s.id;
-    s.xellSleep(s.xell, s.id);
+    s.check("xellSleep", s.xellSleep(s.xell, s.id));
     s.marker(XELL_SIMULATION_START);
 }
 

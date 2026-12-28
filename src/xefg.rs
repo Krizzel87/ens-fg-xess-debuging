@@ -60,6 +60,21 @@ fn state() -> i32 {
 }
 
 static MAX_FN: AtomicUsize = AtomicUsize::new(0);
+static LIMIT_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// The bridge can change the XeLL frame limit while the game runs.
+pub fn has_limit() -> bool {
+    LIMIT_FN.load(Relaxed) != 0
+}
+
+/// Frame limit in frames shown per second (0 = off); the bridge applies it when it changes.
+fn set_limit(fps: u32) {
+    let f = LIMIT_FN.load(Relaxed);
+    if f != 0 {
+        // SAFETY: ensx_set_limit of ensxefg_bridge.h; it only stores an atomic.
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32)>(f)(fps) }
+    }
+}
 
 /// Most generated frames per rendered frame the GPU can do (at least 1).
 pub fn max_interpolated() -> u32 {
@@ -220,6 +235,8 @@ unsafe extern "C" fn frame(swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
     std::panic::catch_unwind(|| {
         crate::fg::xefg_set_swap_size(swap_w, swap_h);
         crate::fg::xefg_hotkey();
+        // the limit belongs to XeSS FG: none while it is off
+        set_limit(if crate::fg::effective_backend() == crate::fg::XESS { crate::fg::xess_limit() } else { 0 });
         let filled = if crate::fg::effective_backend() == crate::fg::XESS {
             // SAFETY: the bridge passes a writable EnsxFrame.
             unsafe { out.as_mut() }.is_some_and(|out| frame_data(out).is_some())
@@ -301,6 +318,12 @@ fn present_fns() -> Option<(Hook, Init)> {
             return None;
         }
         MAX_FN.store(max as usize, Relaxed);
+        // SAFETY: as above.
+        let limit = unsafe { crate::GetProcAddress(m, c"ensx_set_limit".as_ptr() as *const u8) };
+        if limit.is_null() {
+            crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll: no frame limit (take both from the same build)");
+        }
+        LIMIT_FN.store(limit as usize, Relaxed);
         STATE_FN.store(st as usize, Relaxed);
         // SAFETY: signatures of ensxefg_bridge.h.
         Some(unsafe { (std::mem::transmute::<*mut c_void, Hook>(h), std::mem::transmute::<*mut c_void, Init>(i)) })

@@ -46,6 +46,7 @@ pub struct FgCfg {
     pub vsync_before: u32,
     /// the game's Reflex setting was Off before frame generation switched it On
     pub reflex_was_off: bool,
+    pub xess_limit: u32,
     /// FPS overlay shown at start / its toggle key
     pub overlay: bool,
     pub overlay_hotkey: i32,
@@ -57,7 +58,7 @@ pub struct FgCfg {
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false })
 }
 pub fn test_pause() -> bool {
     cfg().test_pause
@@ -90,6 +91,8 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         reflex: b("fg_reflex", true),
         vsync_before: get("fg_vsync_before").and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0),
         reflex_was_off: b("fg_reflex_was_off", false),
+        // checked (and reported) by the bridge, which accepts 0 or 20..1000
+        xess_limit: get("xefg_limit").and_then(|v| v.parse().ok()).unwrap_or(0),
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
         hud_tags: b("fg_hud_tags", true),
@@ -774,6 +777,19 @@ pub fn xess_max_mult() -> u32 {
 }
 pub fn xess_mult() -> u32 {
     dlss_mult().min(xess_max_mult()).max(2)
+}
+/// XeLL frame limit in frames shown per second (0 = off), from the menu or ens-fg.ini.
+static REQUESTED_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+pub fn xess_limit() -> u32 {
+    match REQUESTED_LIMIT.load(Relaxed) {
+        u32::MAX => cfg().xess_limit,
+        v => v,
+    }
+}
+pub fn request_limit(v: u32) {
+    if REQUESTED_LIMIT.swap(v, SeqCst) != v {
+        set_ini("xefg_limit", &v.to_string(), "# XeSS FG: most frames shown per second, generated ones included (0 = no limit) (set by the graphics menu)");
+    }
 }
 /// Frame generation the user asked for (0 = off, 1 = DLSS FG, 2 = FSR FG, 3 = XeSS FG).
 pub fn requested_backend() -> u32 {

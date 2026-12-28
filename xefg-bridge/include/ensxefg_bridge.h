@@ -95,6 +95,8 @@ ENSXEFG_API void* ensx_hook(const char* name, void* next);
 ENSXEFG_API int   ensx_state(void);
 // Hoechste Zahl Zwischenbilder je Bild, die die GPU kann (0 = noch unbekannt).
 ENSXEFG_API int   ensx_max_interpolated(void);
+// XeLL-Limit in ausgegebenen Bildern je Sekunde (0 = keins, sonst 20 bis 1000); jederzeit aenderbar.
+ENSXEFG_API void  ensx_set_limit(uint32_t fps);
 
 #ifdef __cplusplus
 }
