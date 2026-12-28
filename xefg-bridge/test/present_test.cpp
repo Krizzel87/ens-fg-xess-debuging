@@ -314,7 +314,11 @@ int main(int argc, char** argv) {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"ensxefg_test";
     RegisterClassW(&wc);
-    g_hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"ensxefg present_test", WS_POPUP | WS_VISIBLE, 60, 60, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+    // Left of all monitors, never activated, not in the taskbar: nothing to see, no focus taken.
+    // PRESENT_TEST_SHOW=1 puts it on the screen.
+    const bool show = GetEnvironmentVariableW(L"PRESENT_TEST_SHOW", nullptr, 0) != 0;
+    const int left = show ? 60 : GetSystemMetrics(SM_XVIRTUALSCREEN) - 6000;
+    g_hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"ensxefg present_test", WS_POPUP | WS_VISIBLE, left, 60, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
     VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, nullptr, 0, wc.hInstance, g_hwnd};
     vk(vkCreateWin32SurfaceKHR(inst, &sci, nullptr, &g_surface), "vkCreateWin32SurfaceKHR");
     uint32_t fn = 16, fam = UINT32_MAX;

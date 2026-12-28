@@ -1022,15 +1022,7 @@ fn pre_present() {
             }
         }
         fr.key_was_down = down;
-        let odown = hotkey_down(cfg().overlay_hotkey);
-        if odown && !fr.okey_was_down && foreground_is_ours() {
-            let on = !overlay::visible();
-            overlay::init(on);
-            overlay::reset();
-            set_ini("overlay", if on { "1" } else { "0" }, "# FPS overlay (game fps / shown fps), toggled with overlay_hotkey");
-            log(&format!("OVERLAY: {}", if on { "on" } else { "off" }));
-        }
-        fr.okey_was_down = odown;
+        overlay_hotkey(&mut fr.okey_was_down);
         // Streamline's count resets on every query: asked once per frame for all who need it
         let checking = fr.cur_frames > 0 && mfg::checking();
         let presented = if fr.cur_frames > 0 && (checking || overlay::visible()) { frames_presented(s) } else { None };
@@ -1236,6 +1228,19 @@ fn transpose(m: &M) -> M {
     r
 }
 
+/// overlay_hotkey (F9): FPS overlay off / on. Once per frame.
+fn overlay_hotkey(was_down: &mut bool) {
+    let down = hotkey_down(cfg().overlay_hotkey);
+    if down && !*was_down && foreground_is_ours() {
+        let on = !overlay::visible();
+        overlay::init(on);
+        overlay::reset();
+        set_ini("overlay", if on { "1" } else { "0" }, "# FPS overlay (game fps / shown fps), toggled with overlay_hotkey");
+        log(&format!("OVERLAY: {}", if on { "on" } else { "off" }));
+    }
+    *was_down = down;
+}
+
 // ------------------------------------------------------------------ for XeSS FG (xefg.rs)
 // The bridge owns the swap-chain, so the wrappers that normally do the following
 // (vkCreateSwapchainKHR, vkGetSwapchainImagesKHR, vkQueuePresentKHR) are not reached.
@@ -1245,6 +1250,7 @@ pub(crate) fn xefg_swapchain(w: u32, h: u32, fmt: u32, colour_space: u32, images
     SWAP_FMT.store(fmt, Relaxed);
     hud::note_swapchain(fmt, colour_space);
     xefg_set_swap_size(w, h);
+    overlay::SWAP_HAS_DST.store(true, SeqCst); // the bridge adds TRANSFER_DST
     hud::note_backbuffers(images);
 }
 
@@ -1256,13 +1262,20 @@ pub(crate) fn xefg_hudless() -> Option<(u64, u32, u32)> {
     Some((fsr::HUD_IMAGE.load(Relaxed), hud::HUD_FMT.load(Relaxed), hud::HUD_LAYOUT.load(Relaxed)))
 }
 
-/// After each present.
-pub(crate) fn xefg_end_frame() {
+/// Once per present. `shown` = images the one before put on the screen, for the FPS overlay.
+pub(crate) fn xefg_end_frame(shown: u32) {
+    if overlay::visible() {
+        overlay::on_frame(Some(shown));
+    }
     hud::on_present();
 }
 
-/// fg_hotkey (F10): XeSS FG off / on.
+/// fg_hotkey (F10): XeSS FG off / on; overlay_hotkey (F9).
 pub(crate) fn xefg_hotkey() {
+    static OVERLAY_KEY: Mutex<bool> = Mutex::new(false);
+    if let Ok(mut was_down) = OVERLAY_KEY.lock() {
+        overlay_hotkey(&mut was_down);
+    }
     static WAS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let down = hotkey_down(cfg().hotkey);
     if down && !WAS_DOWN.load(Relaxed) && foreground_is_ours() && xess_available() {

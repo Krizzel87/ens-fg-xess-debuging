@@ -22,13 +22,17 @@ public:
               const DXGI_SWAP_CHAIN_DESC1& desc, IDXGISwapChain3** out);
     void disable();
 
+    void gameSubmit();   // before each vkQueueSubmit of the game, any thread
     void submitBegin();  // vor der Vulkan-Abgabe des Bildes
     void submitEnd();
     // Vor Present: Daten markieren (frame = nullptr: fuer dieses Bild keine).
     uint32_t maxInterpolated() const;
-    void beforePresent(const EnsxFrame* frame, ID3D12Resource* depth, ID3D12Resource* motion,
+    // `id` = frameId() when the game presented; both may run on the present thread.
+    void beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* depth, ID3D12Resource* motion,
                        ID3D12Resource* hudless, uint32_t width, uint32_t height);
-    void afterPresent();
+    void afterPresent(uint32_t id);
+    uint32_t frameId() const;    // the frame the game is working on
+    uint32_t lastShown() const;  // images the last present put on the screen (1 = no generated one)
     void pace();         // nach Present: XeLL wartet, naechstes Bild beginnt
 
 private:

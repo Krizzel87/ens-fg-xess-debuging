@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -56,6 +57,7 @@ struct Presenter {
     HANDLE event{};
     uint64_t doneValue{};
     UINT flags{};
+    bool ownThread{};  // Present runs on the present thread, see PresentThread
     ~Presenter() { if (event) CloseHandle(event); }
 };
 
@@ -114,6 +116,15 @@ struct State {
 // fuer ensx_state: ohne Sperre lesbar (ens-fg fragt auch aus dem frame-Aufruf heraus)
 std::atomic<int> g_state{0};  // 0 Vulkan, 1 D3D12 ohne XeFG, 2 D3D12 mit XeFG
 std::atomic<int> g_maxInterpolated{0};
+std::atomic<int> g_shown{1};  // for ensx_last_shown
+
+// The Xefg of the current output for h_submit. Its own lock: State::mx is held during Present.
+std::mutex g_currentMx;
+std::shared_ptr<ensx::Xefg> g_current;
+void set_current(std::shared_ptr<ensx::Xefg> fg) {
+    std::lock_guard<std::mutex> l(g_currentMx);
+    g_current.swap(fg);
+}
 
 State& S() {
     static State* s = new State;  // nie zerstoert: kein Aufraeumen beim Prozessende
@@ -166,7 +177,85 @@ bool wait_done(Presenter& p, uint64_t value, DWORD ms) {
     return true;
 }
 
+bool d3d_present(Presenter& p, Swap& sw, Slot& t, uint64_t vkValue, uint64_t doneValue, uint32_t id, const EnsxFrame* data);
+
+// On GPUs without Intel's driver, Present of the XeSS FG swap-chain waits 5 - 12 ms for the GPU. On
+// the game's thread that is time in which it prepares nothing, and the GPU runs dry afterwards
+// (measured: 56 instead of 75 rendered frames per second). So Present gets a thread of its own.
+// One frame at a time: the game waits for the previous one before it hands over the next.
+// The thread never takes State::mx; whoever changes or frees what it uses calls drain() first.
+struct PresentThread {
+    struct Job {
+        Presenter* p;
+        Swap* sw;
+        Slot* slot;
+        uint64_t vkValue, doneValue;
+        uint32_t id;
+        bool hasData;
+        EnsxFrame data;
+    };
+    std::mutex mx;
+    std::condition_variable cv;
+    Job job{};
+    bool busy{}, failed{}, started{};
+
+    void post(const Job& j) {
+        std::unique_lock<std::mutex> l(mx);
+        if (!started) {
+            // it runs until the process ends: this DLL has to stay loaded
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&g_shown), &self);
+            HANDLE t = CreateThread(nullptr, 0, [](void* me) -> DWORD {
+                static_cast<PresentThread*>(me)->loop();
+            }, this, 0, nullptr);
+            if (!t) {  // no thread: present right here
+                l.unlock();
+                const bool ok = d3d_present(*j.p, *j.sw, *j.slot, j.vkValue, j.doneValue, j.id, j.hasData ? &j.data : nullptr);
+                l.lock();
+                failed = failed || !ok;
+                return;
+            }
+            SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
+            CloseHandle(t);
+            started = true;
+        }
+        job = j;
+        busy = true;
+        cv.notify_all();
+    }
+    void drain() {
+        std::unique_lock<std::mutex> l(mx);
+        cv.wait(l, [this] { return !busy; });
+    }
+    // drain(), and: did a Present fail since the last call?
+    bool take_failure() {
+        std::unique_lock<std::mutex> l(mx);
+        cv.wait(l, [this] { return !busy; });
+        return std::exchange(failed, false);
+    }
+    [[noreturn]] void loop() {
+        std::unique_lock<std::mutex> l(mx);
+        for (;;) {
+            cv.wait(l, [this] { return busy; });
+            const Job j = job;
+            l.unlock();
+            const bool ok = d3d_present(*j.p, *j.sw, *j.slot, j.vkValue, j.doneValue, j.id, j.hasData ? &j.data : nullptr);
+            l.lock();
+            failed = failed || !ok;
+            busy = false;
+            cv.notify_all();
+        }
+    }
+};
+// never destroyed: the thread may still wait in it when the process ends
+PresentThread& present_thread() {
+    static PresentThread* t = new PresentThread;
+    return *t;
+}
+
 void wait_presenter_idle() {
+    present_thread().drain();
     Presenter* p = S().presenter.get();
     if (!p) return;
     auto* q = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(S().bridge));
@@ -258,7 +347,8 @@ bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
         ici.arrayLayers = ci.imageArrayLayers;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = ci.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.usage = ci.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;  // ens-fg's FPS overlay is copied in
         ici.sharingMode = ci.imageSharingMode;
         ici.queueFamilyIndexCount = ci.queueFamilyIndexCount;
         ici.pQueueFamilyIndices = ci.pQueueFamilyIndices;
@@ -302,8 +392,12 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
                         fmt != DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (s.presenter) {
         wait_presenter_idle();
+        present_thread().take_failure();  // was about the old swap-chain
         if (s.presenter->fg) s.presenter->fg->disable();
-        if (s.presenter->hwnd != hwnd || (s.presenter->fg != nullptr) != wantFg) s.presenter.reset();
+        if (s.presenter->hwnd != hwnd || (s.presenter->fg != nullptr) != wantFg) {
+            set_current(nullptr);
+            s.presenter.reset();
+        }
     }
     if (s.presenter) {
         HRESULT hr = s.presenter->chain->ResizeBuffers(buffers, sw.width, sw.height, fmt, s.presenter->flags);
@@ -340,6 +434,12 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
                 s.fgFailed = true;
                 logf("XeFG nicht moeglich: Ausgabe ohne Zwischenbilder");
             }
+            // Intel's driver paces the images itself, and there XeLL has to hold back the game.
+            ComPtr<IDXGIAdapter1> adapter;
+            DXGI_ADAPTER_DESC1 ad{};
+            p->ownThread = p->fg && SUCCEEDED(factory->EnumAdapterByLuid(d3d->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
+                           SUCCEEDED(adapter->GetDesc1(&ad)) && ad.VendorId != 0x8086;
+            if (p->ownThread) logf("Present runs on its own thread");
         }
         if (!p->chain) {
             ComPtr<IDXGISwapChain1> chain;
@@ -354,6 +454,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     }
     g_maxInterpolated = s.presenter->fg ? static_cast<int>(s.presenter->fg->maxInterpolated()) : 0;
     g_state = s.presenter->fg ? 2 : 1;
+    set_current(s.presenter->fg);
     HRESULT hr = s.presenter->chain->SetColorSpace1(space);
     if (FAILED(hr)) logf("Farbraum %d nicht gesetzt 0x%08lx", space, static_cast<unsigned long>(hr));
     return true;
@@ -375,6 +476,19 @@ PFN_vkWaitForPresentKHR n_waitPresent;
 PFN_vkWaitForPresent2KHR n_waitPresent2;
 PFN_vkDestroyDevice n_destroyDevice;
 PFN_vkCreateImage n_createImage;
+PFN_vkQueueSubmit n_submit;
+
+VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmitInfo* infos, VkFence fence) {
+    if (g_state.load() == 2) {
+        std::shared_ptr<ensx::Xefg> fg;
+        {
+            std::lock_guard<std::mutex> l(g_currentMx);
+            fg = g_current;
+        }
+        if (fg) fg->gameSubmit();
+    }
+    return n_submit(queue, n, infos, fence);
+}
 
 // Tiefe und Bewegungsvektoren des Spiels muessen sich kopieren lassen.
 VKAPI_ATTR VkResult VKAPI_CALL h_createImage(VkDevice dev, const VkImageCreateInfo* ci,
@@ -411,6 +525,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroySurface(VkInstance i, VkSurfaceKHR surface, 
         if (it != s.surfaces.end()) {
             if (s.presenter && s.presenter->hwnd == it->second) {
                 wait_presenter_idle();
+                set_current(nullptr);
                 s.presenter.reset();
                 g_state = 0;
             }
@@ -763,14 +878,12 @@ bool record_copy(Swap& sw, Slot& t, uint32_t family, const EnsxFrame* data) {
     return s.vk.vkEndCommandBuffer(t.cmd) == VK_SUCCESS;
 }
 
-bool d3d_present(Swap& sw, Slot& t, uint64_t vkValue, const EnsxFrame* data) {
+// Signals `doneValue` in every case: the slot is free again after that.
+bool d3d_present(Presenter& p, Swap& sw, Slot& t, uint64_t vkValue, uint64_t doneValue, uint32_t id, const EnsxFrame* data) {
     State& s = S();
-    Presenter& p = *s.presenter;
     auto* queue = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(s.bridge));
     ComPtr<ID3D12Resource> back;
     HRESULT hr = queue->Wait(static_cast<ID3D12Fence*>(s.toD3d.d3d12), vkValue);
-    const bool waiting = SUCCEEDED(hr);
-    bool signaled = false;
     if (SUCCEEDED(hr)) hr = p.chain->GetBuffer(p.chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back));
     if (SUCCEEDED(hr)) hr = t.allocator->Reset();
     if (SUCCEEDED(hr)) hr = t.list->Reset(t.allocator.Get(), nullptr);
@@ -792,21 +905,16 @@ bool d3d_present(Swap& sw, Slot& t, uint64_t vkValue, const EnsxFrame* data) {
         queue->ExecuteCommandLists(1, lists);
         const UINT flags = (sw.interval == 0 && p.flags) ? DXGI_PRESENT_ALLOW_TEARING : 0;
         if (p.fg)
-            p.fg->beforePresent(data, static_cast<ID3D12Resource*>(t.depth.d3d12),
+            p.fg->beforePresent(id, data, static_cast<ID3D12Resource*>(t.depth.d3d12),
                                 static_cast<ID3D12Resource*>(t.motion.d3d12),
                                 data && data->hudless ? static_cast<ID3D12Resource*>(t.hud.d3d12) : nullptr,
                                 sw.width, sw.height);
         hr = p.chain->Present(sw.interval, flags);
-        if (p.fg) p.fg->afterPresent();
-        queue->Signal(p.done.Get(), ++p.doneValue);
-        t.done = p.doneValue;
-        signaled = true;
+        if (p.fg) p.fg->afterPresent(id);
+        g_shown = p.fg ? static_cast<int>(p.fg->lastShown()) : 1;
     }
+    queue->Signal(p.done.Get(), doneValue);  // nach der Vulkan-Kopie, auf die die Queue wartet
     if (FAILED(hr)) {
-        if (waiting && !signaled) {  // die Vulkan-Kopie laeuft noch: Platz erst danach freigeben
-            queue->Signal(p.done.Get(), ++p.doneValue);
-            t.done = p.doneValue;
-        }
         static int n = 0;
         if (n++ < 8) logf("D3D12-Present 0x%08lx", static_cast<unsigned long>(hr));
         return false;
@@ -833,6 +941,9 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
                 // image size: in fullscreen below the screen's resolution the two always differ
                 // (DXGI scales the image), and the game would rebuild every frame.
                 result = VK_ERROR_OUT_OF_DATE_KHR;
+
+            // The previous frame is out, and what the present thread used is free from here on.
+            if (present_thread().take_failure()) result = VK_ERROR_OUT_OF_DATE_KHR;
 
             auto family = s.queues.find(queue);
             EnsxFrame frame{};
@@ -874,8 +985,15 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
                 result = vr;
             } else if (result == VK_SUCCESS) {
                 s.toD3dValue = value;
-                if (!d3d_present(*sw, sw->slots[i], value, data ? &frame : nullptr)) result = VK_ERROR_OUT_OF_DATE_KHR;
-                else if (++s.presented == 1 || s.presented == 600)
+                Presenter& p = *s.presenter;
+                Slot& slot = sw->slots[i];
+                slot.done = ++p.doneValue;
+                const uint32_t id = fg ? fg->frameId() : 0;
+                if (p.ownThread)
+                    present_thread().post({&p, sw, &slot, value, slot.done, id, data, frame});
+                else if (!d3d_present(p, *sw, slot, value, slot.done, id, data ? &frame : nullptr))
+                    result = VK_ERROR_OUT_OF_DATE_KHR;
+                if (result == VK_SUCCESS && (++s.presented == 1 || s.presented == 600))
                     logf("%llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
             }
             if (info->pResults) info->pResults[0] = result;
@@ -926,6 +1044,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
                 wait_presenter_idle();
                 for (auto& [h, sw] : s.swaps) free_swap(*sw);
                 s.swaps.clear();
+                set_current(nullptr);
                 s.presenter.reset();
                 g_state = 0;
                 ensx_destroy_fence(s.bridge, &s.toD3d);
@@ -977,11 +1096,13 @@ void* ensx_hook(const char* name, void* next) {
     HOOK(vkWaitForPresent2KHR, n_waitPresent2, h_waitPresent2)
     HOOK(vkDestroyDevice, n_destroyDevice, h_destroyDevice)
     HOOK(vkCreateImage, n_createImage, h_createImage)
+    HOOK(vkQueueSubmit, n_submit, h_submit)
 #undef HOOK
     return next;
 }
 
 int ensx_state(void) { return g_state.load(); }
 int ensx_max_interpolated(void) { return g_maxInterpolated.load(); }
+int ensx_last_shown(void) { return g_shown.load(); }
 
 } // extern "C"

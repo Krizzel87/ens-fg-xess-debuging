@@ -70,6 +70,17 @@ pub fn max_interpolated() -> u32 {
     }
 }
 
+static SHOWN_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Images the last present put on the screen (1 = no generated one).
+fn last_shown() -> u32 {
+    match SHOWN_FN.load(Relaxed) {
+        0 => 1,
+        // SAFETY: ensx_last_shown of ensxefg_bridge.h; it only reads an atomic.
+        f => unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() }.clamp(0, 4) as u32,
+    }
+}
+
 /// The window is fed by the bridge: DLSS FG and FSR FG cannot work on it.
 pub fn owns_output() -> bool {
     state() > 0
@@ -242,7 +253,7 @@ unsafe extern "C" fn frame(swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
             false
         };
         // counts the frame for the HUD-less image (after it was read above)
-        crate::fg::xefg_end_frame();
+        crate::fg::xefg_end_frame(last_shown());
         filled as i32
     })
     .unwrap_or(0)
@@ -310,6 +321,13 @@ fn present_fns() -> Option<(Hook, Init)> {
             crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll (take both from the same build)");
             return None;
         }
+        // SAFETY: as above.
+        let shown = unsafe { crate::GetProcAddress(m, c"ensx_last_shown".as_ptr() as *const u8) };
+        if shown.is_null() {
+            crate::log("XeFG: ensxefg_bridge.dll is older than this vulkan-1.dll (take both from the same build)");
+            return None;
+        }
+        SHOWN_FN.store(shown as usize, Relaxed);
         MAX_FN.store(max as usize, Relaxed);
         STATE_FN.store(st as usize, Relaxed);
         // SAFETY: signatures of ensxefg_bridge.h.

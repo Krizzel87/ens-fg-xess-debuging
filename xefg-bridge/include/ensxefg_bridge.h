@@ -95,6 +95,8 @@ ENSXEFG_API void* ensx_hook(const char* name, void* next);
 ENSXEFG_API int   ensx_state(void);
 // Hoechste Zahl Zwischenbilder je Bild, die die GPU kann (0 = noch unbekannt).
 ENSXEFG_API int   ensx_max_interpolated(void);
+// Images the last present put on the screen: 1 = the rendered one only, 2 = with one generated, ...
+ENSXEFG_API int   ensx_last_shown(void);
 
 #ifdef __cplusplus
 }
