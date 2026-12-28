@@ -771,6 +771,11 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     Some(QueuePlan { ci: new_ci, _infos: ib, _prios: prios, present: (present as u32, pi), acquire: (acquire as u32, ai) })
 }
 
+/// Our own image-acquire queue (0 = none). Unused by FSR while XeFG output is on.
+pub fn acquire_queue() -> usize {
+    ACQ_Q.load(SeqCst)
+}
+
 /// After the device was created with the plan: fetch our two queues.
 pub fn device_created(dev: usize, plan: &QueuePlan) {
     let gq = crate::sys_gdpa(dev, c"vkGetDeviceQueue".as_ptr());

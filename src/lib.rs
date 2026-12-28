@@ -48,6 +48,7 @@ mod layout;
 mod metering;
 mod mfg;
 mod patch;
+mod xefg;
 
 type HMODULE = *mut c_void;
 type Pfn = usize;
@@ -311,7 +312,7 @@ struct Cfg {
 const INI_KEYS: [(&str, &str, &str); 18] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
-    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
+    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
     ("fg_mode", "2", "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)"),
     ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
@@ -1062,6 +1063,9 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
     log(&format!("vkCreateDevice -> {r}"));
     if r == 0 {
         let _ = catch_unwind(arm_guard_clear);
+        let _ = catch_unwind(xefg::probe);
+        let dev = safe_read_u64(out as usize).unwrap_or(0) as usize;
+        let _ = catch_unwind(|| xefg::device_created(pd, dev));
     }
     r
 }

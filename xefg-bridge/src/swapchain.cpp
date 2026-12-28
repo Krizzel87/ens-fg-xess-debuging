@@ -1,0 +1,978 @@
+// Stufe 2: "virtuelle Swapchain". Das Spiel rendert in eigene VkImages; beim Present wird das
+// Bild in eine geteilte Textur kopiert und von D3D12 ueber eine DXGI-Swapchain ins Spielfenster
+// ausgegeben, mit Intel XeSS Frame Generation (xefg.cpp), wenn moeglich.
+//
+// Ein Fenster, das einmal eine DXGI-Flip-Swapchain hatte, nimmt oft keine Vulkan-Swapchain mehr
+// an. Deshalb: einmal entschieden, bleibt es fuer die ganze Sitzung dabei; zurueck auf Vulkan
+// geht es nur, solange noch keine DXGI-Swapchain erzeugt wurde.
+#include "ensxefg_bridge.h"
+#include "xefg.h"
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr uint32_t kMaxImages = 8;
+
+#define VK_FNS(X) \
+    X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) \
+    X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkQueueSubmit) X(vkDeviceWaitIdle) \
+    X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
+    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage)
+
+struct Vk {
+#define DECLARE(n) PFN_##n n{};
+    VK_FNS(DECLARE)
+    DECLARE(vkGetDeviceProcAddr)
+    DECLARE(vkGetPhysicalDeviceMemoryProperties)
+#undef DECLARE
+};
+
+// Die DXGI-Swapchain bleibt bestehen, wenn das Spiel seine Swapchain neu erzeugt.
+struct Presenter {
+    HWND hwnd{};
+    std::shared_ptr<ensx::Xefg> fg;  // vor chain: wird nach ihr zerstoert
+    ComPtr<IDXGISwapChain3> chain;
+    ComPtr<ID3D12Fence> done;  // D3D12 ist mit einem Bild fertig
+    HANDLE event{};
+    uint64_t doneValue{};
+    UINT flags{};
+    ~Presenter() { if (event) CloseHandle(event); }
+};
+
+struct Slot {
+    VkImage image{};
+    VkDeviceMemory memory{};
+    EnsxImage shared{};
+    VkCommandBuffer cmd{};
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    uint64_t done{};  // Wert von Presenter::done, ab dem der Platz wieder frei ist
+    // Tiefe und Bewegung fuer XeFG
+    EnsxImage depth{}, motion{};
+    EnsxImage hud{};          // Spielbild ohne HUD (Format und Groesse der Ausgabe)
+    uint32_t hudW{}, hudH{};
+    VkBuffer depthBuffer{};  // Zwischenstation: D32 laesst sich nicht direkt in R32 kopieren
+    VkDeviceMemory depthMemory{};
+    uint32_t depthW{}, depthH{}, motionW{}, motionH{};
+    bool hasData{};          // in diesem Bild gefuellt
+};
+
+struct Swap {
+    HWND hwnd{};
+    uint32_t width{}, height{}, layers{1};
+    VkFormat format{};
+    UINT interval{1};
+    bool retired{};
+    uint32_t next{};
+    std::vector<Slot> slots;
+    VkCommandPool pool{};
+    uint32_t poolFamily{UINT32_MAX};
+};
+
+struct State {
+    std::mutex mx;
+    EnsxInit init{};
+    bool ready{};
+    bool disabled{};   // nach einem Fehler vor der ersten DXGI-Swapchain: normaler Vulkan-Weg
+    bool tookOver{};   // das Fenster gehoert jetzt D3D12
+    Vk vk;
+    EnsxBridge* bridge{};
+    EnsxFence toD3d{};  // Vulkan signalisiert, D3D12 wartet
+    uint64_t toD3dValue{};
+    std::unique_ptr<Presenter> presenter;
+    std::map<uint64_t, std::unique_ptr<Swap>> swaps;
+    std::map<VkSurfaceKHR, HWND> surfaces;
+    std::map<VkQueue, uint32_t> queues;
+    VkQueue lastPresentQueue{};
+    uint64_t nextHandle{0xE5F0000000000001ull};
+    uint64_t presented{};
+    bool fgFailed{};   // XeFG ging nicht: bis zum Ende ohne
+    bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
+};
+
+// fuer ensx_state: ohne Sperre lesbar (ens-fg fragt auch aus dem frame-Aufruf heraus)
+std::atomic<int> g_state{0};  // 0 Vulkan, 1 D3D12 ohne XeFG, 2 D3D12 mit XeFG
+std::atomic<int> g_maxInterpolated{0};
+
+State& S() {
+    static State* s = new State;  // nie zerstoert: kein Aufraeumen beim Prozessende
+    return *s;
+}
+
+void logf(const char* fmt, ...) {
+    char buf[512];
+    va_list a;
+    va_start(a, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, a);
+    va_end(a);
+    if (S().init.log) S().init.log(buf);
+}
+
+template <class T> uint64_t key(T h) { return (uint64_t)h; }
+
+Swap* find(VkSwapchainKHR sc) {
+    auto it = S().swaps.find(key(sc));
+    return it == S().swaps.end() ? nullptr : it->second.get();
+}
+
+bool dxgi_format(VkFormat f, VkColorSpaceKHR cs, DXGI_FORMAT& fmt, DXGI_COLOR_SPACE_TYPE& space) {
+    space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: fmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+    case VK_FORMAT_B8G8R8A8_UNORM: fmt = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: fmt = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: fmt = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+    default: return false;
+    }
+    if (cs == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+        space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    else if (cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
+        space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    else if (cs != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+        return false;
+    return true;
+}
+
+bool wait_done(Presenter& p, uint64_t value, DWORD ms) {
+    if (p.done->GetCompletedValue() >= value) return true;
+    if (FAILED(p.done->SetEventOnCompletion(value, p.event))) return false;
+    const ULONGLONG start = GetTickCount64();
+    while (p.done->GetCompletedValue() < value) {  // das Event kann von frueher noch gesetzt sein
+        const ULONGLONG spent = GetTickCount64() - start;
+        if (spent >= ms) return false;
+        WaitForSingleObject(p.event, static_cast<DWORD>(ms - spent));
+    }
+    return true;
+}
+
+void wait_presenter_idle() {
+    Presenter* p = S().presenter.get();
+    if (!p) return;
+    auto* q = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(S().bridge));
+    q->Signal(p->done.Get(), ++p->doneValue);
+    if (!wait_done(*p, p->doneValue, 2000)) logf("D3D12 antwortet nicht (Warten nach 2 s abgebrochen)");
+}
+
+void free_data(Slot& t) {
+    State& s = S();
+    const VkDevice dev = s.init.device;
+    ensx_destroy_image(s.bridge, &t.depth);
+    ensx_destroy_image(s.bridge, &t.motion);
+    ensx_destroy_image(s.bridge, &t.hud);
+    if (t.depthBuffer) s.vk.vkDestroyBuffer(dev, t.depthBuffer, nullptr);
+    if (t.depthMemory) s.vk.vkFreeMemory(dev, t.depthMemory, nullptr);
+    t.depthBuffer = VK_NULL_HANDLE;
+    t.depthMemory = VK_NULL_HANDLE;
+    t.depthW = t.depthH = t.motionW = t.motionH = 0;
+}
+
+void free_swap(Swap& sw) {
+    State& s = S();
+    const VkDevice dev = s.init.device;
+    for (Slot& t : sw.slots) {
+        if (t.image) s.vk.vkDestroyImage(dev, t.image, nullptr);
+        if (t.memory) s.vk.vkFreeMemory(dev, t.memory, nullptr);
+        ensx_destroy_image(s.bridge, &t.shared);
+        free_data(t);
+    }
+    sw.slots.clear();
+    if (sw.pool) s.vk.vkDestroyCommandPool(dev, sw.pool, nullptr);
+    sw.pool = VK_NULL_HANDLE;
+}
+
+bool setup() {
+    State& s = S();
+    if (s.bridge) return true;
+    const auto gipa = s.init.gipa;
+    s.vk.vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(s.init.instance, "vkGetDeviceProcAddr"));
+    s.vk.vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        gipa(s.init.instance, "vkGetPhysicalDeviceMemoryProperties"));
+    if (!s.vk.vkGetDeviceProcAddr || !s.vk.vkGetPhysicalDeviceMemoryProperties) return false;
+#define LOAD(n) \
+    s.vk.n = reinterpret_cast<PFN_##n>(s.vk.vkGetDeviceProcAddr(s.init.device, #n)); \
+    if (!s.vk.n) { logf("Funktion fehlt: " #n); return false; }
+    VK_FNS(LOAD)
+#undef LOAD
+    EnsxBridge* b = nullptr;
+    if (ensx_create(s.init.instance, s.init.physical, s.init.device, gipa, &b) != 0) {
+        logf("Bruecke: %s", ensx_last_error());
+        return false;
+    }
+    if (ensx_create_fence(b, &s.toD3d) != 0) {
+        logf("Fence: %s", ensx_last_error());
+        ensx_destroy(b);
+        return false;
+    }
+    s.bridge = b;
+    return true;
+}
+
+bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
+    State& s = S();
+    const VkDevice dev = s.init.device;
+    auto* d3d = static_cast<ID3D12Device*>(ensx_d3d12_device(s.bridge));
+    VkPhysicalDeviceMemoryProperties mem{};
+    s.vk.vkGetPhysicalDeviceMemoryProperties(s.init.physical, &mem);
+
+    VkImageFormatListCreateInfo formats{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    const bool mutableFormat = ci.flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    for (auto* n = static_cast<const VkBaseInStructure*>(ci.pNext); n; n = n->pNext)
+        if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            auto* l = reinterpret_cast<const VkImageFormatListCreateInfo*>(n);
+            formats.viewFormatCount = l->viewFormatCount;
+            formats.pViewFormats = l->pViewFormats;
+        }
+
+    sw.slots.resize(count);
+    for (Slot& t : sw.slots) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        if (mutableFormat) {
+            ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            if (formats.viewFormatCount) ici.pNext = &formats;
+        }
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = ci.imageFormat;
+        ici.extent = {ci.imageExtent.width, ci.imageExtent.height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = ci.imageArrayLayers;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = ci.imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = ci.imageSharingMode;
+        ici.queueFamilyIndexCount = ci.queueFamilyIndexCount;
+        ici.pQueueFamilyIndices = ci.pQueueFamilyIndices;
+        VkResult vr = s.vk.vkCreateImage(dev, &ici, nullptr, &t.image);
+        if (vr != VK_SUCCESS) { logf("vkCreateImage -> %d", vr); return false; }
+        VkMemoryRequirements req{};
+        s.vk.vkGetImageMemoryRequirements(dev, t.image, &req);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+        if (type == UINT32_MAX) { logf("kein Grafikspeicher-Typ"); return false; }
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, t.image, VK_NULL_HANDLE};
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated, req.size, type};
+        vr = s.vk.vkAllocateMemory(dev, &alloc, nullptr, &t.memory);
+        if (vr != VK_SUCCESS) { logf("vkAllocateMemory -> %d", vr); return false; }
+        vr = s.vk.vkBindImageMemory(dev, t.image, t.memory, 0);
+        if (vr != VK_SUCCESS) { logf("vkBindImageMemory -> %d", vr); return false; }
+
+        if (ensx_create_image(s.bridge, sw.width, sw.height, sw.format, 0, &t.shared) != 0) {
+            logf("geteilte Textur: %s", ensx_last_error());
+            return false;
+        }
+        HRESULT hr = d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&t.allocator));
+        if (SUCCEEDED(hr))
+            hr = d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, t.allocator.Get(), nullptr, IID_PPV_ARGS(&t.list));
+        if (FAILED(hr)) { logf("D3D12-Befehlsliste 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+        t.list->Close();
+    }
+    return true;
+}
+
+// DXGI-Swapchain anlegen oder an die neue Groesse anpassen. Mit XeFG ist es dessen Proxy.
+bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    State& s = S();
+    auto* d3d = static_cast<ID3D12Device*>(ensx_d3d12_device(s.bridge));
+    auto* queue = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(s.bridge));
+    const UINT buffers = 3;
+    // XeFG kann kein scRGB (FP16)
+    const bool wantFg = s.init.frame && s.init.interpolated && !s.fgFailed &&
+                        fmt != DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (s.presenter) {
+        wait_presenter_idle();
+        if (s.presenter->fg) s.presenter->fg->disable();
+        if (s.presenter->hwnd != hwnd || (s.presenter->fg != nullptr) != wantFg) s.presenter.reset();
+    }
+    if (s.presenter) {
+        HRESULT hr = s.presenter->chain->ResizeBuffers(buffers, sw.width, sw.height, fmt, s.presenter->flags);
+        if (FAILED(hr)) { logf("ResizeBuffers 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+    } else {
+        auto p = std::make_unique<Presenter>();
+        p->hwnd = hwnd;
+        ComPtr<IDXGIFactory5> factory;
+        HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+        if (FAILED(hr)) { logf("DXGI-Factory 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+        BOOL tearing = FALSE;
+        if (FAILED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof tearing))) tearing = FALSE;
+        p->flags = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        hr = d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p->done));
+        if (FAILED(hr)) { logf("CreateFence 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+        p->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!p->event) return false;
+        DXGI_SWAP_CHAIN_DESC1 d{};
+        d.Width = sw.width;
+        d.Height = sw.height;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d.BufferCount = buffers;
+        d.Scaling = DXGI_SCALING_STRETCH;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        d.Flags = p->flags;
+        if (wantFg) {
+            p->fg = ensx::Xefg::create(d3d, s.init.interpolated, s.init.log);
+            if (!p->fg || !p->fg->init(queue, factory.Get(), hwnd, d, p->chain.ReleaseAndGetAddressOf())) {
+                p->chain.Reset();
+                p->fg.reset();
+                s.fgFailed = true;
+                logf("XeFG nicht moeglich: Ausgabe ohne Zwischenbilder");
+            }
+        }
+        if (!p->chain) {
+            ComPtr<IDXGISwapChain1> chain;
+            hr = factory->CreateSwapChainForHwnd(queue, hwnd, &d, nullptr, nullptr, &chain);
+            if (FAILED(hr)) { logf("CreateSwapChainForHwnd 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+            hr = chain.As(&p->chain);
+            if (FAILED(hr)) return false;
+        }
+        factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        s.presenter = std::move(p);
+        s.tookOver = true;
+    }
+    g_maxInterpolated = s.presenter->fg ? static_cast<int>(s.presenter->fg->maxInterpolated()) : 0;
+    g_state = s.presenter->fg ? 2 : 1;
+    HRESULT hr = s.presenter->chain->SetColorSpace1(space);
+    if (FAILED(hr)) logf("Farbraum %d nicht gesetzt 0x%08lx", space, static_cast<unsigned long>(hr));
+    return true;
+}
+
+// ------------------------------------------------------------------ die Ersatzfunktionen
+
+PFN_vkCreateWin32SurfaceKHR n_createSurface;
+PFN_vkDestroySurfaceKHR n_destroySurface;
+PFN_vkGetDeviceQueue n_getQueue;
+PFN_vkGetDeviceQueue2 n_getQueue2;
+PFN_vkCreateSwapchainKHR n_createSwapchain;
+PFN_vkDestroySwapchainKHR n_destroySwapchain;
+PFN_vkGetSwapchainImagesKHR n_getImages;
+PFN_vkAcquireNextImageKHR n_acquire;
+PFN_vkQueuePresentKHR n_present;
+PFN_vkSetHdrMetadataEXT n_setHdr;
+PFN_vkWaitForPresentKHR n_waitPresent;
+PFN_vkWaitForPresent2KHR n_waitPresent2;
+PFN_vkDestroyDevice n_destroyDevice;
+PFN_vkCreateImage n_createImage;
+
+// Tiefe und Bewegungsvektoren des Spiels muessen sich kopieren lassen.
+VKAPI_ATTR VkResult VKAPI_CALL h_createImage(VkDevice dev, const VkImageCreateInfo* ci,
+                                             const VkAllocationCallbacks* a, VkImage* out) {
+    const State& s = S();
+    const VkImageUsageFlags targets = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (ci && s.ready && dev == s.init.device && s.init.frame && (ci->usage & targets) &&
+        !(ci->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
+        (ci->format == VK_FORMAT_D32_SFLOAT || ci->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+         ci->format == VK_FORMAT_R32_SFLOAT || ci->format == VK_FORMAT_R16G16_SFLOAT)) {
+        VkImageCreateInfo mine = *ci;
+        mine.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        return n_createImage(dev, &mine, a, out);
+    }
+    return n_createImage(dev, ci, a, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_createSurface(VkInstance i, const VkWin32SurfaceCreateInfoKHR* ci,
+                                               const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    VkResult r = n_createSurface(i, ci, a, out);
+    if (r == VK_SUCCESS && ci && out) {
+        std::lock_guard<std::mutex> l(S().mx);
+        S().surfaces[*out] = ci->hwnd;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL h_destroySurface(VkInstance i, VkSurfaceKHR surface, const VkAllocationCallbacks* a) {
+    {
+        State& s = S();
+        std::lock_guard<std::mutex> l(s.mx);
+        auto it = s.surfaces.find(surface);
+        if (it != s.surfaces.end()) {
+            if (s.presenter && s.presenter->hwnd == it->second) {
+                wait_presenter_idle();
+                s.presenter.reset();
+                g_state = 0;
+            }
+            s.surfaces.erase(it);
+        }
+    }
+    n_destroySurface(i, surface, a);
+}
+
+VKAPI_ATTR void VKAPI_CALL h_getQueue(VkDevice d, uint32_t family, uint32_t index, VkQueue* out) {
+    n_getQueue(d, family, index, out);
+    if (out && *out) {
+        std::lock_guard<std::mutex> l(S().mx);
+        S().queues[*out] = family;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL h_getQueue2(VkDevice d, const VkDeviceQueueInfo2* info, VkQueue* out) {
+    n_getQueue2(d, info, out);
+    if (info && out && *out) {
+        std::lock_guard<std::mutex> l(S().mx);
+        S().queues[*out] = info->queueFamilyIndex;
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* ci,
+                                                 const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
+    State& s = S();
+    {
+        std::lock_guard<std::mutex> l(s.mx);
+        auto surface = ci ? s.surfaces.find(ci->surface) : s.surfaces.end();
+        DXGI_FORMAT fmt{};
+        DXGI_COLOR_SPACE_TYPE space{};
+        const char* no = nullptr;
+        if (s.disabled) no = "abgeschaltet";
+        else if (!s.ready || dev != s.init.device) no = "anderes Geraet";
+        else if (!ci || !out || surface == s.surfaces.end()) no = "Fenster unbekannt";
+        else if (!dxgi_format(ci->imageFormat, ci->imageColorSpace, fmt, space)) no = "Format/Farbraum nicht unterstuetzt";
+        else if (!setup()) no = "Bruecke nicht bereit";
+        if (!no) {
+            if (Swap* old = find(ci->oldSwapchain)) old->retired = true;
+            auto sw = std::make_unique<Swap>();
+            sw->hwnd = surface->second;
+            sw->width = ci->imageExtent.width;
+            sw->height = ci->imageExtent.height;
+            sw->layers = ci->imageArrayLayers;
+            sw->format = ci->imageFormat;
+            sw->interval = (ci->presentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                            ci->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? 1 : 0;
+            const uint32_t count = std::min(std::max(ci->minImageCount, 3u), kMaxImages);
+            if (make_images(*sw, *ci, count) && make_presenter(surface->second, *sw, fmt, space)) {
+                const uint64_t h = s.nextHandle++;
+                logf("D3D12-Ausgabe aktiv: %ux%u, VkFormat %d, Farbraum %d, %u Bilder, VSync %u",
+                     sw->width, sw->height, sw->format, ci->imageColorSpace, count, sw->interval);
+                if (s.init.swapchain) {  // vor den Views des Spiels: HUD-Trennung braucht die Bilder
+                    uint64_t images[kMaxImages]{};
+                    for (uint32_t i = 0; i < count; ++i) images[i] = key(sw->slots[i].image);
+                    s.init.swapchain(sw->width, sw->height, sw->format, ci->imageColorSpace, images, count);
+                }
+                s.swaps[h] = std::move(sw);
+                *out = (VkSwapchainKHR)h;
+                return VK_SUCCESS;
+            }
+            free_swap(*sw);
+            no = "Aufbau fehlgeschlagen";
+        }
+        if (s.tookOver) {  // das Fenster gehoert D3D12: eine Vulkan-Swapchain ginge nicht mehr
+            logf("Swapchain nicht erzeugt (%s)", no);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        s.disabled = true;
+        logf("D3D12-Ausgabe nicht moeglich (%s): normaler Vulkan-Weg", no);
+    }
+    return n_createSwapchain(dev, ci, a, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL h_destroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    {
+        State& s = S();
+        std::lock_guard<std::mutex> l(s.mx);
+        if (Swap* sw = find(sc)) {
+            wait_presenter_idle();
+            free_swap(*sw);
+            s.swaps.erase(key(sc));
+            return;
+        }
+    }
+    n_destroySwapchain(dev, sc, a);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_getImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* count, VkImage* images) {
+    {
+        std::lock_guard<std::mutex> l(S().mx);
+        if (Swap* sw = find(sc)) {
+            const uint32_t n = static_cast<uint32_t>(sw->slots.size());
+            if (!images) { *count = n; return VK_SUCCESS; }
+            const uint32_t m = std::min(*count, n);
+            for (uint32_t i = 0; i < m; ++i) images[i] = sw->slots[i].image;
+            *count = m;
+            return m < n ? VK_INCOMPLETE : VK_SUCCESS;
+        }
+    }
+    return n_getImages(dev, sc, count, images);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout,
+                                         VkSemaphore semaphore, VkFence fence, uint32_t* index) {
+    {
+        State& s = S();
+        std::lock_guard<std::mutex> l(s.mx);
+        if (Swap* sw = find(sc)) {
+            if (sw->retired || !s.presenter) return VK_ERROR_OUT_OF_DATE_KHR;
+            const uint32_t i = sw->next;
+            // nie endlos warten: nach 5 s gilt die Swapchain als unbrauchbar
+            const uint64_t ms = timeout == UINT64_MAX ? 5000 : std::min<uint64_t>((timeout + 999999) / 1000000, 5000);
+            if (!wait_done(*s.presenter, sw->slots[i].done, static_cast<DWORD>(ms))) {
+                if (timeout == 0) return VK_NOT_READY;
+                if (timeout != UINT64_MAX) return VK_TIMEOUT;
+                logf("acquire: D3D12 ist nach 5 s nicht fertig");
+                return VK_ERROR_OUT_OF_DATE_KHR;
+            }
+            VkQueue q = s.init.acquireQueue;
+            if (!q) q = s.lastPresentQueue;
+            if (!q && !s.queues.empty()) q = s.queues.begin()->first;
+            if (!q) { logf("acquire: keine Queue bekannt"); return VK_ERROR_OUT_OF_DATE_KHR; }
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.signalSemaphoreCount = semaphore ? 1 : 0;
+            si.pSignalSemaphores = &semaphore;
+            VkResult r = s.vk.vkQueueSubmit(q, 1, &si, fence);
+            if (r != VK_SUCCESS) return r;
+            sw->next = (i + 1) % static_cast<uint32_t>(sw->slots.size());
+            *index = i;
+            return VK_SUCCESS;
+        }
+    }
+    return n_acquire(dev, sc, timeout, semaphore, fence, index);
+}
+
+void barrier(VkCommandBuffer cmd, VkImage image, uint32_t layers, VkImageLayout from, VkImageLayout to,
+             VkAccessFlags src, VkAccessFlags dst, uint32_t srcFamily = VK_QUEUE_FAMILY_IGNORED,
+             uint32_t dstFamily = VK_QUEUE_FAMILY_IGNORED, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = src;
+    b.dstAccessMask = dst;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = srcFamily;
+    b.dstQueueFamilyIndex = dstFamily;
+    b.image = image;
+    b.subresourceRange = {aspect, 0, 1, 0, layers};
+    S().vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+// Geteilte Texturen und Puffer passend zu den Texturen des Spiels.
+bool make_data(Slot& t, const EnsxFrame& f) {
+    State& s = S();
+    const VkDevice dev = s.init.device;
+    if (t.depthW == f.depthWidth && t.depthH == f.depthHeight && t.motionW == f.motionWidth &&
+        t.motionH == f.motionHeight)
+        return true;
+    wait_presenter_idle();
+    free_data(t);
+    if (ensx_create_image(s.bridge, f.depthWidth, f.depthHeight, VK_FORMAT_R32_SFLOAT, 0, &t.depth) != 0 ||
+        ensx_create_image(s.bridge, f.motionWidth, f.motionHeight, VK_FORMAT_R16G16_SFLOAT, 0, &t.motion) != 0) {
+        logf("Tiefe/Bewegung: %s", ensx_last_error());
+        return false;
+    }
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = static_cast<VkDeviceSize>(f.depthWidth) * f.depthHeight * 4;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (s.vk.vkCreateBuffer(dev, &bci, nullptr, &t.depthBuffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    s.vk.vkGetBufferMemoryRequirements(dev, t.depthBuffer, &req);
+    VkPhysicalDeviceMemoryProperties mem{};
+    s.vk.vkGetPhysicalDeviceMemoryProperties(s.init.physical, &mem);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+    if (type == UINT32_MAX) return false;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
+    if (s.vk.vkAllocateMemory(dev, &alloc, nullptr, &t.depthMemory) != VK_SUCCESS ||
+        s.vk.vkBindBufferMemory(dev, t.depthBuffer, t.depthMemory, 0) != VK_SUCCESS)
+        return false;
+    t.depthW = f.depthWidth;
+    t.depthH = f.depthHeight;
+    t.motionW = f.motionWidth;
+    t.motionH = f.motionHeight;
+    logf("Tiefe %ux%u (VkFormat %d), Bewegung %ux%u (VkFormat %d), gerendert %ux%u", f.depthWidth, f.depthHeight,
+         f.depthFormat, f.motionWidth, f.motionHeight, f.motionFormat, f.renderWidth, f.renderHeight);
+    return true;
+}
+
+void record_data(VkCommandBuffer cmd, Slot& t, const EnsxFrame& f, uint32_t family) {
+    State& s = S();
+    const bool direct = f.depthFormat == VK_FORMAT_R32_SFLOAT;
+    VkImageAspectFlags depthAspect = direct ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    const VkImageAspectFlags depthBarrier =
+        f.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ? depthAspect | VK_IMAGE_ASPECT_STENCIL_BIT : depthAspect;
+    auto game = [&](VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to) {
+        barrier(cmd, image, 1, from, to, VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED, aspect);
+    };
+    auto target = [&](VkImage image) {
+        barrier(cmd, image, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+    };
+    auto release = [&](VkImage image) {
+        barrier(cmd, image, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, 0, family, VK_QUEUE_FAMILY_EXTERNAL);
+    };
+    game(f.depth, depthBarrier, f.depthLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    game(f.motion, VK_IMAGE_ASPECT_COLOR_BIT, f.motionLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    target(t.depth.image);
+    target(t.motion.image);
+
+    VkImageCopy whole{};
+    whole.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    whole.dstSubresource = whole.srcSubresource;
+    whole.extent = {f.motionWidth, f.motionHeight, 1};
+    s.vk.vkCmdCopyImage(cmd, f.motion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.motion.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole);
+    whole.extent = {f.depthWidth, f.depthHeight, 1};
+    if (direct) {
+        s.vk.vkCmdCopyImage(cmd, f.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.depth.image,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole);
+    } else {
+        VkBufferImageCopy region{};
+        region.imageSubresource = {depthAspect, 0, 0, 1};
+        region.imageExtent = {f.depthWidth, f.depthHeight, 1};
+        s.vk.vkCmdCopyImageToBuffer(cmd, f.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.depthBuffer, 1, &region);
+        VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = t.depthBuffer;
+        b.size = VK_WHOLE_SIZE;
+        s.vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                  nullptr, 1, &b, 0, nullptr);
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        s.vk.vkCmdCopyBufferToImage(cmd, t.depthBuffer, t.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                    &region);
+    }
+    release(t.depth.image);
+    release(t.motion.image);
+    if (f.hudless) {
+        game(f.hudless, VK_IMAGE_ASPECT_COLOR_BIT, f.hudlessLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        target(t.hud.image);
+        VkImageCopy h{};
+        h.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        h.dstSubresource = h.srcSubresource;
+        h.extent = {t.hudW, t.hudH, 1};
+        s.vk.vkCmdCopyImage(cmd, f.hudless, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.hud.image,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &h);
+        release(t.hud.image);
+        game(f.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.hudlessLayout);
+    }
+    game(f.depth, depthBarrier, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.depthLayout);
+    game(f.motion, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.motionLayout);
+}
+
+// Was von ens-fg kommt, pruefen und den Platz vorbereiten.
+bool fetch_data(const Swap& sw, Slot& t, EnsxFrame& f) {
+    State& s = S();
+    // frame() auch nach einem Kopierfehler rufen: ens-fg zaehlt daran seine Bilder
+    if (!s.presenter->fg || !s.init.frame(sw.width, sw.height, &f) || s.dataFailed) return false;
+    const bool depthOk = f.depthFormat == VK_FORMAT_D32_SFLOAT || f.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                         f.depthFormat == VK_FORMAT_R32_SFLOAT;
+    if (!depthOk || f.motionFormat != VK_FORMAT_R16G16_SFLOAT) {
+        static int n = 0;
+        if (n++ < 4) logf("Format nicht unterstuetzt: Tiefe %d, Bewegung %d", f.depthFormat, f.motionFormat);
+        return false;
+    }
+    if (!f.depth || !f.motion || !f.renderWidth || !f.renderHeight ||
+        f.depthLayout == VK_IMAGE_LAYOUT_UNDEFINED || f.motionLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        static int n = 0;
+        if (n++ < 4) logf("Tiefe/Bewegung ohne gueltigen Zustand: Layout %d / %d", f.depthLayout, f.motionLayout);
+        return false;
+    }
+    if (f.renderWidth > f.depthWidth || f.renderHeight > f.depthHeight ||
+        f.renderWidth > f.motionWidth || f.renderHeight > f.motionHeight) {
+        static int n = 0;
+        if (n++ < 4) logf("Renderbereich %ux%u groesser als Tiefe %ux%u / Bewegung %ux%u", f.renderWidth, f.renderHeight,
+                          f.depthWidth, f.depthHeight, f.motionWidth, f.motionHeight);
+        return false;
+    }
+    if (!make_data(t, f)) {
+        s.dataFailed = true;
+        logf("Tiefe/Bewegung nicht kopierbar: keine Zwischenbilder");
+        return false;
+    }
+    // Bild ohne HUD: nur wenn es zum Ausgabeformat passt
+    if (f.hudless && (f.hudlessFormat != sw.format || f.hudlessLayout == VK_IMAGE_LAYOUT_UNDEFINED)) f.hudless = VK_NULL_HANDLE;
+    if (f.hudless && !t.hud.image &&
+        ensx_create_image(s.bridge, sw.width, sw.height, sw.format, 0, &t.hud) != 0) {
+        static int n = 0;
+        if (n++ < 4) logf("HUD-lose Textur: %s", ensx_last_error());
+        f.hudless = VK_NULL_HANDLE;
+    }
+    t.hudW = sw.width;
+    t.hudH = sw.height;
+    return true;
+}
+
+bool record_copy(Swap& sw, Slot& t, uint32_t family, const EnsxFrame* data) {
+    State& s = S();
+    const VkDevice dev = s.init.device;
+    if (sw.poolFamily != family) {
+        if (sw.pool) {
+            s.vk.vkDeviceWaitIdle(dev);
+            s.vk.vkDestroyCommandPool(dev, sw.pool, nullptr);
+            sw.pool = VK_NULL_HANDLE;
+        }
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+        if (s.vk.vkCreateCommandPool(dev, &pci, nullptr, &sw.pool) != VK_SUCCESS) return false;
+        for (Slot& x : sw.slots) {
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
+                                           sw.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (s.vk.vkAllocateCommandBuffers(dev, &ai, &x.cmd) != VK_SUCCESS) return false;
+        }
+        sw.poolFamily = family;
+    }
+    s.vk.vkResetCommandBuffer(t.cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    if (s.vk.vkBeginCommandBuffer(t.cmd, &bi) != VK_SUCCESS) return false;
+    barrier(t.cmd, t.image, sw.layers, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(t.cmd, t.shared.image, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = region.srcSubresource;
+    region.extent = {sw.width, sw.height, 1};
+    s.vk.vkCmdCopyImage(t.cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.shared.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    barrier(t.cmd, t.shared.image, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0, family, VK_QUEUE_FAMILY_EXTERNAL);
+    barrier(t.cmd, t.image, sw.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT);
+    if (data) record_data(t.cmd, t, *data, family);
+    return s.vk.vkEndCommandBuffer(t.cmd) == VK_SUCCESS;
+}
+
+bool d3d_present(Swap& sw, Slot& t, uint64_t vkValue, const EnsxFrame* data) {
+    State& s = S();
+    Presenter& p = *s.presenter;
+    auto* queue = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(s.bridge));
+    ComPtr<ID3D12Resource> back;
+    HRESULT hr = queue->Wait(static_cast<ID3D12Fence*>(s.toD3d.d3d12), vkValue);
+    const bool waiting = SUCCEEDED(hr);
+    bool signaled = false;
+    if (SUCCEEDED(hr)) hr = p.chain->GetBuffer(p.chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back));
+    if (SUCCEEDED(hr)) hr = t.allocator->Reset();
+    if (SUCCEEDED(hr)) hr = t.list->Reset(t.allocator.Get(), nullptr);
+    if (SUCCEEDED(hr)) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = back.Get();
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        t.list->ResourceBarrier(1, &b);
+        t.list->CopyResource(back.Get(), static_cast<ID3D12Resource*>(t.shared.d3d12));
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        t.list->ResourceBarrier(1, &b);
+        hr = t.list->Close();
+    }
+    if (SUCCEEDED(hr)) {
+        ID3D12CommandList* lists[] = {t.list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        const UINT flags = (sw.interval == 0 && p.flags) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        if (p.fg)
+            p.fg->beforePresent(data, static_cast<ID3D12Resource*>(t.depth.d3d12),
+                                static_cast<ID3D12Resource*>(t.motion.d3d12),
+                                data && data->hudless ? static_cast<ID3D12Resource*>(t.hud.d3d12) : nullptr,
+                                sw.width, sw.height);
+        hr = p.chain->Present(sw.interval, flags);
+        if (p.fg) p.fg->afterPresent();
+        queue->Signal(p.done.Get(), ++p.doneValue);
+        t.done = p.doneValue;
+        signaled = true;
+    }
+    if (FAILED(hr)) {
+        if (waiting && !signaled) {  // die Vulkan-Kopie laeuft noch: Platz erst danach freigeben
+            queue->Signal(p.done.Get(), ++p.doneValue);
+            t.done = p.doneValue;
+        }
+        static int n = 0;
+        if (n++ < 8) logf("D3D12-Present 0x%08lx", static_cast<unsigned long>(hr));
+        return false;
+    }
+    return true;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* info) {
+    State& s = S();
+    std::shared_ptr<ensx::Xefg> pace;
+    VkResult result = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> l(s.mx);
+        Swap* sw = (info && info->swapchainCount == 1) ? find(info->pSwapchains[0]) : nullptr;
+        if (sw) {
+            s.lastPresentQueue = queue;
+            const uint32_t i = info->pImageIndices[0];
+            RECT rc{};
+            if (sw->retired || !s.presenter || i >= sw->slots.size())
+                result = VK_ERROR_OUT_OF_DATE_KHR;
+            else if (GetClientRect(sw->hwnd, &rc) && rc.right > 0 && rc.bottom > 0 &&
+                     (static_cast<uint32_t>(rc.right) != sw->width || static_cast<uint32_t>(rc.bottom) != sw->height))
+                result = VK_ERROR_OUT_OF_DATE_KHR;  // Fenstergroesse geaendert: Spiel baut neu
+
+            auto family = s.queues.find(queue);
+            EnsxFrame frame{};
+            bool data = result == VK_SUCCESS && fetch_data(*sw, sw->slots[i], frame);
+            if (result == VK_SUCCESS &&
+                (family == s.queues.end() || !record_copy(*sw, sw->slots[i], family->second, data ? &frame : nullptr))) {
+                static int n = 0;
+                if (n++ < 4) logf("Kopie nicht moeglich (Queue %s)", family == s.queues.end() ? "unbekannt" : "bekannt");
+                result = VK_ERROR_OUT_OF_DATE_KHR;
+            }
+
+            // Die Semaphoren des Spiels werden in jedem Fall verbraucht.
+            VkFence presentFence = VK_NULL_HANDLE;
+            for (auto* n = static_cast<const VkBaseInStructure*>(info->pNext); n; n = n->pNext)
+                if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
+                    presentFence = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(n)->pFences[0];
+            std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            const uint64_t value = s.toD3dValue + 1;
+            VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            timeline.signalSemaphoreValueCount = 1;
+            timeline.pSignalSemaphoreValues = &value;
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.waitSemaphoreCount = info->waitSemaphoreCount;
+            si.pWaitSemaphores = info->pWaitSemaphores;
+            si.pWaitDstStageMask = stages.data();
+            if (result == VK_SUCCESS) {
+                si.pNext = &timeline;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &sw->slots[i].cmd;
+                si.signalSemaphoreCount = 1;
+                si.pSignalSemaphores = &s.toD3d.semaphore;
+            }
+            auto fg = (result == VK_SUCCESS) ? s.presenter->fg : nullptr;
+            if (fg) fg->submitBegin();
+            VkResult vr = s.vk.vkQueueSubmit(queue, 1, &si, presentFence);
+            if (fg) fg->submitEnd();
+            if (vr != VK_SUCCESS) {
+                logf("vkQueueSubmit beim Present -> %d", vr);
+                result = vr;
+            } else if (result == VK_SUCCESS) {
+                s.toD3dValue = value;
+                if (!d3d_present(*sw, sw->slots[i], value, data ? &frame : nullptr)) result = VK_ERROR_OUT_OF_DATE_KHR;
+                else if (++s.presented == 1 || s.presented == 600)
+                    logf("%llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
+            }
+            if (info->pResults) info->pResults[0] = result;
+            pace = fg;
+        } else {
+            result = VK_NOT_READY;  // Marke: nicht unsere Swapchain
+        }
+    }
+    if (result == VK_NOT_READY) return n_present(queue, info);
+    if (pace) pace->pace();  // XeLL wartet hier, ohne die Sperre zu halten
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL h_setHdr(VkDevice dev, uint32_t n, const VkSwapchainKHR* scs, const VkHdrMetadataEXT* meta) {
+    for (uint32_t i = 0; i < n; ++i) {
+        bool ours;
+        {
+            std::lock_guard<std::mutex> l(S().mx);
+            ours = find(scs[i]) != nullptr;
+        }
+        if (!ours) n_setHdr(dev, 1, &scs[i], &meta[i]);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_waitPresent(VkDevice dev, VkSwapchainKHR sc, uint64_t id, uint64_t timeout) {
+    {
+        std::lock_guard<std::mutex> l(S().mx);
+        if (find(sc)) return VK_SUCCESS;
+    }
+    return n_waitPresent(dev, sc, id, timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_waitPresent2(VkDevice dev, VkSwapchainKHR sc, const VkPresentWait2InfoKHR* info) {
+    {
+        std::lock_guard<std::mutex> l(S().mx);
+        if (find(sc)) return VK_SUCCESS;
+    }
+    return n_waitPresent2(dev, sc, info);
+}
+
+VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallbacks* a) {
+    {
+        State& s = S();
+        std::lock_guard<std::mutex> l(s.mx);
+        if (s.ready && dev == s.init.device) {
+            if (s.bridge) {
+                s.vk.vkDeviceWaitIdle(dev);
+                wait_presenter_idle();
+                for (auto& [h, sw] : s.swaps) free_swap(*sw);
+                s.swaps.clear();
+                s.presenter.reset();
+                g_state = 0;
+                ensx_destroy_fence(s.bridge, &s.toD3d);
+                ensx_destroy(s.bridge);
+                s.bridge = nullptr;
+            }
+            logf("Geraet wird beendet, %llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
+            s.ready = false;
+            s.tookOver = false;
+            s.queues.clear();
+        }
+    }
+    n_destroyDevice(dev, a);
+}
+
+} // namespace
+
+extern "C" {
+
+void ensx_present_init(const EnsxInit* init) {
+    State& s = S();
+    std::lock_guard<std::mutex> l(s.mx);
+    if (!init || s.ready) return;
+    s.init = *init;
+    s.ready = true;
+    logf("Stufe 3: D3D12-Ausgabe eingeschaltet (xefg_present=1), Zwischenbilder %u, Acquire-Queue %s",
+         init->interpolated, init->acquireQueue ? "eigene" : "vom Spiel");
+}
+
+void* ensx_hook(const char* name, void* next) {
+    if (!name || !next) return next;
+#define HOOK(vk, var, fn)                                            \
+    if (std::strcmp(name, #vk) == 0) {                               \
+        if (next != reinterpret_cast<void*>(&fn))                    \
+            var = reinterpret_cast<PFN_##vk>(next);                  \
+        return reinterpret_cast<void*>(&fn);                         \
+    }
+    HOOK(vkCreateWin32SurfaceKHR, n_createSurface, h_createSurface)
+    HOOK(vkDestroySurfaceKHR, n_destroySurface, h_destroySurface)
+    HOOK(vkGetDeviceQueue, n_getQueue, h_getQueue)
+    HOOK(vkGetDeviceQueue2, n_getQueue2, h_getQueue2)
+    HOOK(vkCreateSwapchainKHR, n_createSwapchain, h_createSwapchain)
+    HOOK(vkDestroySwapchainKHR, n_destroySwapchain, h_destroySwapchain)
+    HOOK(vkGetSwapchainImagesKHR, n_getImages, h_getImages)
+    HOOK(vkAcquireNextImageKHR, n_acquire, h_acquire)
+    HOOK(vkQueuePresentKHR, n_present, h_present)
+    HOOK(vkSetHdrMetadataEXT, n_setHdr, h_setHdr)
+    HOOK(vkWaitForPresentKHR, n_waitPresent, h_waitPresent)
+    HOOK(vkWaitForPresent2KHR, n_waitPresent2, h_waitPresent2)
+    HOOK(vkDestroyDevice, n_destroyDevice, h_destroyDevice)
+    HOOK(vkCreateImage, n_createImage, h_createImage)
+#undef HOOK
+    return next;
+}
+
+int ensx_state(void) { return g_state.load(); }
+int ensx_max_interpolated(void) { return g_maxInterpolated.load(); }
+
+} // extern "C"

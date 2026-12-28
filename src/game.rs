@@ -327,6 +327,7 @@ const FG_DESC_BOTH: &[u8] = b"Generates extra frames between rendered ones for s
 const FG_DESC_DLSS: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x to 6x.";
 const FG_DESC_FSR: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS Frame Generation needs a GeForce RTX 40 or newer).";
 const FG_DESC_FSR_LOCKED: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nFSR FG: AMD FidelityFX Frame Generation, 2x (DLSS FG on this card needs the DLSS FG Unlocker below).";
+const FG_DESC_XESS: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nXeSS FG: Intel XeSS Frame Generation.";
 const FG_DESC_NONE: &[u8] = b"Frame generation is not available on this graphics card / driver.";
 const FG_DESC_BOTH_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x. Best quality.\nFSR FG: AMD FidelityFX Frame Generation, 2x.";
 const FG_DESC_DLSS_2X: &[u8] = b"Generates extra frames between rendered ones for smoother motion.\nDLSS FG: NVIDIA DLSS Frame Generation, 2x.";
@@ -376,9 +377,14 @@ fn draw_fg_rows(aa: usize) {
     if fsr {
         entries.push((2, b"FSR FG"));
     }
+    let xess = fg::xess_available();
+    if xess {
+        entries.push((3, b"XeSS FG"));
+    }
     let unlocker = crate::mfg::toggle();
     let only_2x = fg::max_mult() <= 2;
     let desc = match (dlss, fsr) {
+        _ if xess => FG_DESC_XESS,
         (true, true) if only_2x => FG_DESC_BOTH_2X,
         (true, true) => FG_DESC_BOTH,
         (true, false) if only_2x => FG_DESC_DLSS_2X,
@@ -388,20 +394,31 @@ fn draw_fg_rows(aa: usize) {
         _ => FG_DESC_NONE,
     };
     let cur = fg::effective_backend();
-    if let Some(v) = draw_list(leaked_list(&FG_LIST), aa, &entries, b"Frame Generation", desc, dlss || fsr, cur) {
+    if let Some(v) = draw_list(leaked_list(&FG_LIST), aa, &entries, b"Frame Generation", desc, dlss || fsr || xess, cur) {
         if v != cur {
-            log(&format!("MENU: Frame Generation -> {}", ["Off", "DLSS FG", "FSR FG"][v.min(2) as usize]));
+            log(&format!("MENU: Frame Generation -> {}", fg::BACKEND_NAMES[v.min(fg::XESS) as usize]));
             fg::request_backend(v);
         }
     }
     if MENU_LOGGED.fetch_add(1, Relaxed) == 0 {
-        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, current {cur})", fg::max_mult()));
+        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, XeSS FG={xess}, current {cur})", fg::max_mult()));
     }
     if fg::effective_backend() == 1 {
         const NAMES: [&[u8]; 5] = [b"2x", b"3x", b"4x", b"5x", b"6x"];
         let max = fg::max_mult().clamp(2, 6);
         let modes: Vec<(u32, &'static [u8])> = (2..=max).map(|m| (m, NAMES[m as usize - 2])).collect();
         let cur = fg::dlss_mult().min(max);
+        if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", MODE_DESC, true, cur) {
+            if v != cur {
+                log(&format!("MENU: Frame Generation Mode -> {v}x"));
+                fg::request_mult(v);
+            }
+        }
+    }
+    if fg::effective_backend() == fg::XESS {
+        const NAMES: [&[u8]; 3] = [b"2x", b"3x", b"4x"];
+        let modes: Vec<(u32, &'static [u8])> = (2..=fg::xess_max_mult()).map(|m| (m, NAMES[m as usize - 2])).collect();
+        let cur = fg::xess_mult();
         if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", MODE_DESC, true, cur) {
             if v != cur {
                 log(&format!("MENU: Frame Generation Mode -> {v}x"));

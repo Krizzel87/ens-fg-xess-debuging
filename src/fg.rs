@@ -78,7 +78,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
     // fg_mode used to be "1 = off, 2..6"; now it is only the DLSS multiplier and fg_backend says
     // which frame generation is on (lib.rs derives fg_backend for old ini files)
     let mode: Option<u32> = get("fg_mode").and_then(|v| v.trim_end_matches(['x', 'X']).parse().ok()).filter(|m| (1..=6).contains(m));
-    let start_backend = get("fg_backend").and_then(|v| v.parse().ok()).filter(|b| *b <= 2).unwrap_or(if mode.unwrap_or(1) > 1 || b("fg_start_on", false) { 1 } else { 0 });
+    let start_backend = get("fg_backend").and_then(|v| v.parse().ok()).filter(|b| *b <= 3).unwrap_or(if mode.unwrap_or(1) > 1 || b("fg_start_on", false) { 1 } else { 0 });
     FgCfg {
         enabled: b("frame_generation", true),
         hotkey,
@@ -762,7 +762,20 @@ fn effective_frames() -> u32 {
     dlss_mult().clamp(2, max) - 1
 }
 
-/// Frame generation the user asked for (0 = off, 1 = DLSS FG, 2 = FSR FG).
+/// Backend number of XeSS FG (ensxefg_bridge.dll).
+pub const XESS: u32 = 3;
+pub const BACKEND_NAMES: [&str; 4] = ["Off", "DLSS FG", "FSR FG", "XeSS FG"];
+pub fn xess_available() -> bool {
+    enabled() && crate::xefg::available()
+}
+/// XeSS FG multiplier (2..4, at most what the GPU can do); shares fg_mode with DLSS FG.
+pub fn xess_max_mult() -> u32 {
+    crate::xefg::max_interpolated() + 1
+}
+pub fn xess_mult() -> u32 {
+    dlss_mult().min(xess_max_mult()).max(2)
+}
+/// Frame generation the user asked for (0 = off, 1 = DLSS FG, 2 = FSR FG, 3 = XeSS FG).
 pub fn requested_backend() -> u32 {
     match REQUESTED_BACKEND.load(Relaxed) {
         u32::MAX => cfg().start_backend,
@@ -771,24 +784,25 @@ pub fn requested_backend() -> u32 {
 }
 /// DLSS FG is possible on this GPU / FSR FG is possible in this session.
 pub fn dlss_available() -> bool {
-    enabled() && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked()
+    enabled() && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked() && !crate::xefg::owns_output()
 }
 pub fn fsr_available() -> bool {
-    enabled() && cfg().fsr && fsr::available()
+    enabled() && cfg().fsr && fsr::available() && !crate::xefg::owns_output()
 }
 /// The requested backend if this GPU / session can do it, otherwise 0 (off).
 pub fn effective_backend() -> u32 {
     match requested_backend() {
         1 if dlss_available() => 1,
         2 if fsr_available() => 2,
+        XESS if xess_available() => XESS,
         _ => 0,
     }
 }
-/// Set the requested backend (0 = off, 1 = DLSS FG, 2 = FSR FG) and remember it in the ini.
+/// Set the requested backend (see BACKEND_NAMES) and remember it in the ini.
 pub fn request_backend(b: u32) {
-    let b = b.min(2);
+    let b = b.min(XESS);
     if REQUESTED_BACKEND.swap(b, SeqCst) != b {
-        set_ini("fg_backend", &b.to_string(), "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)");
+        set_ini("fg_backend", &b.to_string(), "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)");
     }
 }
 /// DLSS FG multiplier asked for (2..6).
@@ -803,7 +817,7 @@ pub fn dlss_mult() -> u32 {
 pub fn request_mult(m: u32) {
     let m = m.clamp(2, 6);
     if REQUESTED_MULT.swap(m, SeqCst) != m {
-        set_ini("fg_mode", &m.to_string(), "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)");
+        set_ini("fg_mode", &m.to_string(), "# frame generation multiplier: DLSS FG 2..6, XeSS FG 2..4 (set by the graphics menu)");
     }
 }
 pub fn enabled() -> bool {
@@ -856,7 +870,7 @@ static REFLEX_WAS_OFF: OnceLock<AtomicBool> = OnceLock::new();
 /// 0 Off, 1 On, 2 On + Boost).
 pub fn reflex_row(cur: u32) -> ReflexRow {
     let was_off = REFLEX_WAS_OFF.get_or_init(|| AtomicBool::new(cfg().reflex_was_off));
-    if enabled() && cfg().reflex && effective_backend() != 0 {
+    if enabled() && cfg().reflex && matches!(effective_backend(), 1 | 2) {
         if cur == 0 && !was_off.swap(true, SeqCst) {
             log("FG: Reflex was off -> switched on while frame generation is on (restored when it is Off)");
             set_ini("fg_reflex_was_off", "1", "# the game's Reflex was off before frame generation switched it on (restored automatically)");
@@ -1222,6 +1236,73 @@ fn transpose(m: &M) -> M {
     r
 }
 
+// ------------------------------------------------------------------ for XeSS FG (xefg.rs)
+// The bridge owns the swap-chain, so the wrappers that normally do the following
+// (vkCreateSwapchainKHR, vkGetSwapchainImagesKHR, vkQueuePresentKHR) are not reached.
+
+/// The bridge made a swap-chain: what the HUD separation needs to know.
+pub(crate) fn xefg_swapchain(w: u32, h: u32, fmt: u32, colour_space: u32, images: &[u64]) {
+    SWAP_FMT.store(fmt, Relaxed);
+    hud::note_swapchain(fmt, colour_space);
+    xefg_set_swap_size(w, h);
+    hud::note_backbuffers(images);
+}
+
+/// The hud-less image of the frame being presented: (image, VkFormat, VkImageLayout).
+pub(crate) fn xefg_hudless() -> Option<(u64, u32, u32)> {
+    if hud::disabled() || fsr::HUD_FRAME.load(Relaxed) != hud::FRAME_NO.load(Relaxed) {
+        return None;
+    }
+    Some((fsr::HUD_IMAGE.load(Relaxed), hud::HUD_FMT.load(Relaxed), hud::HUD_LAYOUT.load(Relaxed)))
+}
+
+/// After each present.
+pub(crate) fn xefg_end_frame() {
+    hud::on_present();
+}
+
+/// fg_hotkey (F10): XeSS FG off / on.
+pub(crate) fn xefg_hotkey() {
+    static WAS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let down = hotkey_down(cfg().hotkey);
+    if down && !WAS_DOWN.load(Relaxed) && foreground_is_ours() && xess_available() {
+        let next = if effective_backend() == XESS { 0 } else { XESS };
+        request_backend(next);
+        log(&format!("FG: hotkey -> {}", BACKEND_NAMES[next as usize]));
+    }
+    WAS_DOWN.store(down, Relaxed);
+}
+
+/// The newest upscaler inputs with a camera; older ones are dropped.
+pub(crate) fn xefg_take_inputs() -> Option<Inputs> {
+    let mut q = QUEUE.lock().ok()?;
+    let last = q.iter().rev().find(|i| i.cam.is_some()).copied();
+    q.clear();
+    last
+}
+
+/// (format, width, height, usage) of a render target the game created.
+pub(crate) fn xefg_image(img: u64) -> Option<(u32, u32, u32, u32)> {
+    IMAGES.lock().ok()?.as_ref()?.get(&img).map(|i| (i.format, i.w, i.h, i.usage))
+}
+
+/// Our replacement swap-chain bypasses w_create_swapchain: the main-view filter needs the size.
+pub(crate) fn xefg_set_swap_size(w: u32, h: u32) {
+    hud::SWAP_W.store(w, Relaxed);
+    hud::SWAP_H.store(h, Relaxed);
+}
+
+/// Row-major view (row vectors, positions relative to `anchor`) and reversed-Z projection.
+pub(crate) fn xefg_matrices(cam: &Cam, anchor: &[i64; 3]) -> ([f32; 16], [f32; 16]) {
+    const K: f64 = 1.0 / 4294967296.0;
+    let p: Vec<f64> = (0..3).map(|i| cam.pos[i].wrapping_sub(anchor[i]) as f64 * K).collect();
+    let mut t = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    t[3][0] = -p[0];
+    t[3][1] = -p[1];
+    t[3][2] = -p[2];
+    (flat(&mul(&t, &view_rot(&axes(cam.q)))), flat(&proj(cam)))
+}
+
 fn build_constants(cur: &Cam, prev: &Cam, jitter: [f32; 2], mvs: [f32; 2], reset: bool) -> Option<Constants> {
     const K: f64 = 1.0 / 4294967296.0;
     let ac = axes(cur.q);
@@ -1289,6 +1370,7 @@ static WATCH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static LAYOUT: [AtomicU32; 2] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
 
 fn note_barrier_image(image: u64, new_layout: u32) {
+    crate::xefg::note_layout(image, new_layout);
     for i in 0..2 {
         if image != 0 && WATCH[i].load(Relaxed) == image {
             LAYOUT[i].store(new_layout, Relaxed);
@@ -1321,6 +1403,10 @@ const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
 /// Called for every function Streamline resolves for the game: returns our wrapper for the few
 /// we need (remembering Streamline's function), otherwise `r` unchanged.
 pub fn wrap(name: &str, r: Pfn) -> Pfn {
+    crate::xefg::hook(name, wrap_fg(name, r))
+}
+
+fn wrap_fg(name: &str, r: Pfn) -> Pfn {
     if r == 0 || !cfg().enabled || SL_MODULE.load(Relaxed) == 0 {
         return r;
     }
@@ -1675,7 +1761,7 @@ pub(crate) fn log_swapchain_state(why: &str) {
             Ok(g) => g.as_ref().map(|d| format!("{:#x}", d.sc)).unwrap_or_else(|| "none".into()),
             Err(_) => "(busy)".into(),
         };
-        let backend = ["Off", "DLSS FG", "FSR FG"][effective_backend().min(2) as usize];
+        let backend = BACKEND_NAMES[effective_backend().min(XESS) as usize];
         let ffx = fsr::chain_handle();
         log(&format!(
             "SWAPCHAIN STATE ({why}): selected {backend}, swap-chain backend wanted {} / active {}, FidelityFX swap-chain {ffx:#x}{}, \
@@ -1881,7 +1967,7 @@ unsafe extern "system" fn w_destroy_image(dev: usize, img: u64, alloc: *const c_
 const LAYOUT_PRESENT: u32 = 1000001002;
 unsafe extern "system" fn w_barrier(cmd: usize, src: u32, dst: u32, dep: u32, nm: u32, pm: *const c_void, nb: u32, pb: *const c_void, ni: u32, pi: *const u8) {
     let watch = (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) != 0;
-    if ni > 0 && !pi.is_null() && (watch || overlay::visible()) {
+    if ni > 0 && !pi.is_null() && (watch || overlay::visible() || crate::xefg::tracking()) {
         let _ = catch_unwind(|| {
             for k in 0..ni.min(4096) as usize {
                 // VkImageMemoryBarrier: 0x48 bytes, oldLayout @0x18, newLayout @0x1c, image @0x28
@@ -1904,7 +1990,7 @@ unsafe extern "system" fn w_barrier(cmd: usize, src: u32, dst: u32, dep: u32, nm
 }
 
 fn scan_dep_info(cmd: usize, dep: usize) {
-    if (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) == 0 && !overlay::visible() {
+    if (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) == 0 && !overlay::visible() && !crate::xefg::tracking() {
         return;
     }
     let _ = catch_unwind(|| {
@@ -2305,8 +2391,8 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
 /// Called by hud.rs right after the replayed composite: tag hud-less (ours) + the game's UI.
 /// hud-less (+ UI image, 0 = none: SDR has no separate UI image) for this frame.
 fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u64, w: u32, h: u32) {
-    if fsr::active() {
-        return; // FidelityFX takes the hud-less image at present (fsr.rs), Streamline is idle
+    if fsr::active() || crate::xefg::owns_output() {
+        return; // FidelityFX / XeFG take the hud-less image at present, Streamline is idle
     }
     let ui_info = if ui_img == 0 { None } else { IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ui_img).copied())) };
     with_frame(|fr, s| {
