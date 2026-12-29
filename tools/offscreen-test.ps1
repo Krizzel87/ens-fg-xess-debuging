@@ -51,7 +51,7 @@ $cases = @(
         Want = "-> XeSS FG", "the graphics device is lost", "VK_ERROR_DEVICE_LOST to the game"; Never = , "XeSS FG output"; Out = "told that the device is lost" }
     @{ Name = "xess6"; Lane = 2; Frames = 1000; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Want = "6x works", $x6 }
     @{ Name = "nounlock"; Lane = 2; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "none"; Want = , $x2; Never = , "x works" }
-    @{ Name = "wrongdll"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "libxell.dll"; Want = "XeSS FG stays at 2x", $x2; Never = , "x works" }
+    @{ Name = "wrongdll"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "libxell.dll"; Want = "XeSS FG goes on without it", $x2; Never = , "x works" }
     @{ Name = "marker"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Marker = $true; Want = '"XeSS FG Unlocker" is off now', $x2; Never = , "x works" }
     @{ Name = "off"; Lane = 2; Uncounted = $true; Frames = 300; Ini = , "frame_generation=0"; Never = "status: \d+ frames", "FSR: generating", "presented/frame=[2-6]" }
     @{ Name = "noxess"; Lane = 3; Frames = 300; Ini = "fg_backend=3", "xess=0"; Never = "status: \d+ frames", "XeFG: unlocker" }

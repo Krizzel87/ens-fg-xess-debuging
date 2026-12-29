@@ -446,7 +446,7 @@ fn draw_fg_rows(aa: usize) {
             }
         }
     }
-    // what MFG-Unlocker makes possible: 3x - 6x XeSS FG on any RTX, DLSS FG on RTX 20 / 30 / 40
+    // what MFG-Unlocker makes possible: 3x - 6x XeSS FG, DLSS FG on RTX 20 / 30 / 40
     draw_switch(&XESS_UNLOCK_LIST, aa, b"XeSS FG Unlocker (Experimental)", crate::xess_unlock::toggle(), crate::xess_unlock::set_toggle);
     draw_switch(&UNLOCK_LIST, aa, b"DLSS FG Unlocker (Experimental)", unlocker, crate::mfg::set_toggle);
 }

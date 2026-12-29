@@ -4,6 +4,14 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.3.1] - 2026-12-29
+
+### Changed
+- The experimental "XeSS FG Unlocker" switch is now shown on every graphics card, not only on GeForce
+  RTX: XeSS FG 3x - 6x on AMD, 5x and 6x on Intel Arc (2x - 4x work there without it). Still off by
+  default. It is not tested on AMD and Intel cards: it can fail or make the graphics driver reset.
+  Reports with `ens-fg.log` are welcome.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added

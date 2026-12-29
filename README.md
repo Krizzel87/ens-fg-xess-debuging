@@ -37,12 +37,12 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
 | XeSS FG 2x | a graphics card with Direct3D 12 |
 | XeSS FG 3x–4x | Intel Arc |
-| XeSS FG 3x–6x on NVIDIA | a GeForce RTX card with the experimental XeSS FG unlocker |
+| XeSS FG up to 6x | the experimental XeSS FG unlocker (untested on AMD and Intel) |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
 The unlockers are switches in the graphics menu, off by default, and work without a restart:
 *DLSS FG Unlocker (Experimental)* is only shown on RTX 20 / 30 / 40, *XeSS FG Unlocker
-(Experimental)* on any GeForce RTX card while XeSS FG is selected.
+(Experimental)* on every card while XeSS FG is selected.
 
 Developed and tested on a GeForce RTX 5080, with all three frame generations. The DLSS FG Unlocker
 was tested on an RTX 3060 Ti at 2x - 6x; RTX 20 and RTX 40 are untested. XeSS FG was developed by
@@ -63,7 +63,7 @@ import the proxy's forwarded exports, which also lead to the real loader.
 On RTX 20 / 30 / 40 (unless `mfg_unlocker=0`) the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
 so its Streamline and NGX hooks are in place from the start. `src/gpu.rs` asks NVAPI for the card
 generation first; with an RTX 50 (or newer) in the PC, or without an RTX 20 / 30 / 40, the DLL is
-not loaded at start-up. The XeSS FG Unlocker loads it later, on any GeForce RTX. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).
+not loaded at start-up. The XeSS FG Unlocker loads it later, on any card. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).
 
 On top of that, a handful of `E8 call` sites in `enshrouded.exe` are redirected (never function
 prologues) to get the frame inputs (depth, motion vectors, camera), to add the menu rows and to

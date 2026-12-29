@@ -340,7 +340,7 @@ const INI_KEYS: [(&str, &str, &str); 19] = [
     ("dlssg", "1", "# dlssg=0 never offers DLSS frame generation (its Streamline plugin is not loaded)"),
     ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40, or with xess_fg_unlocker=1) and hides its menu switches"),
     ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
-    ("xess_fg_unlocker", "0", "# EXPERIMENTAL XeSS FG Unlocker: 1 = offer XeSS FG 3x - 6x on GeForce RTX; needs mfg_unlocker=1 (set by the graphics menu)"),
+    ("xess_fg_unlocker", "0", "# EXPERIMENTAL XeSS FG Unlocker: 1 = offer XeSS FG up to 6x; not tested on AMD and Intel cards; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_reflex", "1", "# advanced: let the mod run NVIDIA Reflex (needed by DLSS FG)"),

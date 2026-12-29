@@ -1,6 +1,10 @@
 # Changelog for the Nexus Mods page: one section per version, one line per entry, plain text.
 # .github/workflows/nexus.yml uploads the section of the released version.
 
+## 1.3.1
+The experimental "XeSS FG Unlocker" switch is now shown on every graphics card, not only on GeForce RTX: XeSS FG 3x to 6x on AMD, 5x and 6x on Intel Arc (2x to 4x work there without it).
+It is still off by default and not tested on AMD and Intel cards: it can fail or make the graphics driver reset. Reports with ens-fg.log are welcome.
+
 ## 1.3.0
 New: Intel XeSS Frame Generation (XeSS FG) as a third choice in Settings > Graphics > Frame Generation. 2x on NVIDIA and AMD cards, 2x to 4x on Intel Arc.
 You can switch between DLSS FG, FSR FG and XeSS FG at any time, without a restart.

@@ -115,7 +115,7 @@ ENSXEFG_API int   ensx_last_shown(void);
 ENSXEFG_API uint32_t ensx_last_present_us(uint32_t* waited);
 // XeLL limit in shown images per second (0 = none, else 20 to 1000); may change at any time.
 ENSXEFG_API void  ensx_set_limit(uint32_t fps);
-// MFGUnlocker.dll (HMODULE), loaded and ready: more than one generated image per frame on GeForce RTX.
+// MFGUnlocker.dll (HMODULE), loaded and ready: up to five generated images per frame.
 // It is started when the next XeSS FG swap-chain is made; any thread. NULL: taken back, if it was not
 // started yet.
 ENSXEFG_API void  ensx_offer_unlocker(void* module);

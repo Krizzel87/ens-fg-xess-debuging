@@ -9,7 +9,7 @@
 [*][b]DLSS FG Unlocker (Experimental)[/b]: DLSS FG 2x–6x on RTX 20 / 30 and 3x–6x on RTX 40. Off by default, no restart needed.[/*]
 [*][b]FSR FG[/b] (AMD FidelityFX Frame Generation, 2x): runs on GPUs without DLSS FG too.[/*]
 [*][b]XeSS FG[/b] (Intel XeSS Frame Generation): 2x on NVIDIA and AMD cards, 2x–4x on Intel Arc.[/*]
-[*][b]XeSS FG Unlocker (Experimental)[/b]: XeSS FG 3x–6x on GeForce RTX cards. Off by default, no restart needed.[/*]
+[*][b]XeSS FG Unlocker (Experimental)[/b]: XeSS FG up to 6x on NVIDIA, AMD and Intel cards. Not tested on AMD and Intel yet. Off by default, no restart needed.[/*]
 [*][b]DLSS Preset[/b]: Auto / M / L / K / J (NVIDIA's DLSS 4.5 presets), applied instantly without a restart.[/*]
 [*][b]FPS overlay[/b] (F9): "game fps / shown fps".[/*]
 [*]HUD stays sharp in generated frames.[/*]
@@ -23,7 +23,7 @@
 [*]Windows 10 / 11.[/*]
 [*][b]DLSS FG:[/b] GeForce RTX 40 series or newer (3x–6x: RTX 50 series), recent NVIDIA driver. With the experimental unlocker also RTX 20 / 30, and 3x–6x on RTX 40.[/*]
 [*][b]FSR FG:[/b] a graphics card with a Vulkan driver.[/*]
-[*][b]XeSS FG:[/b] a graphics card with Direct3D 12. 3x–4x: Intel Arc. 3x–6x: a GeForce RTX card with the experimental unlocker.[/*]
+[*][b]XeSS FG:[/b] a graphics card with Direct3D 12. 3x–4x: Intel Arc. Up to 6x: with the experimental unlocker.[/*]
 [*][b]DLSS Preset:[/b] any GeForce RTX card with DLSS or DLAA selected in the game.[/*]
 [/list][b]Tested on a GeForce RTX 5080, the DLSS FG Unlocker on an RTX 3060 Ti (2x–6x), and XeSS FG by its author on an Intel Arc 140V.[/b] RTX 20, RTX 40 and AMD cards are [b]untested[/b]. If something the mod needs does not start on your system, it turns itself off and the game runs normally. Reports (with ens-fg.log) are very welcome.
 
@@ -60,7 +60,7 @@ Kiln's own "DLSS preset" setting overrides this mod's DLSS Preset row: leave one
 [*][b]Frame Generation[/b] (directly above Anti-Aliasing): Off / DLSS FG / FSR FG / XeSS FG. Switching takes a moment; the screen may flash once.[/*]
 [*][b]Frame Generation Mode[/b] (with DLSS FG or XeSS FG): 2x – 6x, only what your card supports.[/*]
 [*][b]DLSS FG Unlocker (Experimental)[/b] (only shown on RTX 20 / 30 / 40): set it to On and the extra DLSS FG options appear. Start with 2x, higher modes cost more on older cards. If a mode above 2x does not work, the mod goes back to 2x. Do not install MFG-Unlocker yourself as well, it is included.[/*]
-[*][b]XeSS FG Unlocker (Experimental)[/b] (shown with XeSS FG on GeForce RTX): set it to On and 3x – 6x appear after a few seconds. If a mode does not work, XeSS FG goes back to 2x.[/*]
+[*][b]XeSS FG Unlocker (Experimental)[/b] (shown with XeSS FG): set it to On and the modes up to 6x appear after a few seconds. If a mode does not work, XeSS FG goes back to 2x. On AMD and Intel cards it is not tested and can make the graphics driver reset.[/*]
 [*][b]XeLL Frame Limit[/b] (shown with XeSS FG): the frame limit for XeSS FG. With the XeSS FG Unlocker on, use it instead of RivaTuner (RTSS), whose limit does not count the generated frames then.[/*]
 [*][b]VSync:[/b] DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected VSync is switched off and greyed out. It comes back when you leave DLSS FG. FSR FG and XeSS FG keep your VSync setting.[/*]
 [*][b]DLSS Preset[/b] (below the DLSS quality row, or below Anti-Aliasing with DLAA):

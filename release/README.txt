@@ -22,8 +22,8 @@ Requirements
   * FSR FG: a graphics card with a Vulkan driver (it runs on the GPU like any shader).
   * XeSS FG: a graphics card with Direct3D 12.
       GeForce RTX: 2x; 3x - 6x with the experimental unlocker (see below)
-      Intel Arc:   2x - 4x
-      AMD:         2x
+      Intel Arc:   2x - 4x; 5x and 6x with the experimental unlocker (untested)
+      AMD:         2x; 3x - 6x with the experimental unlocker (untested)
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
 Tested on: GeForce RTX 5080 (DLSS FG, FSR FG, XeSS FG); the DLSS FG Unlocker on an
@@ -134,13 +134,16 @@ mfg_unlocker=0 in ens-fg.ini; the row is gone then.
     the file the row is gone and the rest of the mod works as usual.
 
 
-GeForce RTX: XeSS FG Unlocker (experimental)
---------------------------------------------
+XeSS FG Unlocker (experimental)
+-------------------------------
 With XeSS FG selected, Settings > Graphics has the row "XeSS FG Unlocker (Experimental)". It is off by
-default. Set it to On and Frame Generation Mode offers 3x - 6x for XeSS FG after a few seconds; the
-picture stands still for a moment then. It uses the same MFGUnlocker.dll, also on RTX 50, and only
-loads it when the row is On and XeSS FG is selected.
+default. Set it to On and Frame Generation Mode offers up to 6x for XeSS FG after a few seconds; the
+picture stands still for a moment then. It uses the same MFGUnlocker.dll, on every graphics
+card, and only loads it when the row is On and XeSS FG is selected.
+  * It is not tested on AMD and Intel cards. There it can fail or make the graphics driver reset (black
+    screen for some seconds, the game closes). Please report how it went, with ens-fg.log.
   * If a mode does not show all its frames, XeSS FG goes back to 2x until you switch the row off and on.
+    With the row off, Intel Arc does 2x - 4x and other cards 2x.
   * If the game crashes with it, the row is Off at the next start.
   * With it on, the frame limit of RivaTuner (RTSS) does not count the generated frames of XeSS FG.
     Use the "XeLL Frame Limit" row instead; it counts them.
@@ -154,7 +157,7 @@ Mods\EnshroudedFrameGen\ens-fg.ini is created on the first start; every setting 
 comment above it. The menu and hotkeys write to it. Useful ones:
   enabled=0           the whole mod off (the game runs as without it)
   fsr=0               no FSR FG; the AMD DLLs are never loaded
-  xess_fg_unlocker=0  XeSS FG stays at 2x on GeForce RTX
+  xess_fg_unlocker=0  no XeSS FG above what the card does by itself
   xess=0              no XeSS FG; its DLLs are never loaded
   dlssg=0             no DLSS FG
   mfg_unlocker=0      never load the DLSS FG Unlocker (RTX 20 / 30 / 40)

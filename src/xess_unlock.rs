@@ -1,16 +1,16 @@
-//! XeSS FG Unlocker (experimental, off by default): XeSS FG 3x - 6x on GeForce RTX.
+//! XeSS FG Unlocker (experimental, off by default): XeSS FG 3x - 6x on cards of every maker.
 //!
-//! Intel's XeSS FG makes one generated frame per rendered one on other makers' cards. MFG-Unlocker,
+//! Intel's XeSS FG makes up to three generated frames per rendered one on Intel Arc, one on other
+//! makers' cards. MFG-Unlocker,
 //! the DLL mfg.rs uses for DLSS FG, lifts that as well. Here it is only loaded once the player has
 //! switched it on and selected XeSS FG, so on an RTX 50 nothing changes for anybody else. (On RTX
 //! 20 / 30 / 40 mfg.rs has loaded it at start-up already.)
 //!
 //! Loading takes a few seconds and runs on a thread of its own; the output stays as it is meanwhile.
 //! Then the bridge gets the module, and it takes effect with the next XeSS FG swap-chain.
-//! Whatever goes wrong leaves XeSS FG at Intel's 2x; a crash switches it off for the next start.
+//! Whatever goes wrong leaves XeSS FG at what the card does by itself; a crash switches it off for the next start.
 use super::*;
 use crate::fg::xefg;
-use crate::gpu::Family;
 use crate::mfg::Toggle;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
@@ -40,13 +40,16 @@ static CHECK: Mutex<(u32, u32, u32)> = Mutex::new((0, 0, 0));
 const CHECK_GOOD: u32 = 120;
 const CHECK_FRAMES: u32 = 900;
 
-fn rtx(f: Family) -> bool {
-    matches!(f, Family::Turing | Family::Ampere | Family::Ada | Family::Native)
+/// Highest multiplier seen without the unlocker.
+static OWN_MAX: AtomicU32 = AtomicU32::new(2);
+/// Highest multiplier the card does by itself: 4 on Intel Arc, else 2.
+fn own_max() -> u32 {
+    OWN_MAX.load(Relaxed).max(if crate::gpu::game_on_intel() { 4 } else { 2 })
 }
-/// Can this session have it at all: allowed, installed, and the game runs on a GeForce RTX.
+/// Can this session have it at all: allowed and installed.
 fn possible() -> bool {
     static PRESENT: OnceLock<bool> = OnceLock::new();
-    MAY_LOAD.load(Relaxed) && rtx(crate::gpu::game_family()) && *PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file())
+    MAY_LOAD.load(Relaxed) && *PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file())
 }
 /// The unlocker works for XeSS FG in this session (whatever the switch says now).
 fn in_use() -> bool {
@@ -91,7 +94,7 @@ fn save_switch(on: bool) {
 fn fail(why: &str) {
     PHASE.store(FAILED, SeqCst);
     mark(false);
-    log(&format!("XeSS FG Unlocker: {why} -> XeSS FG stays at 2x"));
+    log(&format!("XeSS FG Unlocker: {why} -> XeSS FG goes on without it"));
 }
 
 /// The loaded module, for good.
@@ -215,10 +218,18 @@ pub fn rebuild_wanted() -> bool {
 
 /// Highest XeSS FG multiplier to offer, from the one the bridge reports.
 pub fn limit(reported: u32) -> u32 {
-    limit_for(in_use(), SWITCH.load(Relaxed), LOWERED.load(Relaxed), reported)
+    let in_use = in_use();
+    if !in_use {
+        OWN_MAX.fetch_max(reported, Relaxed);
+    }
+    limit_for(in_use, SWITCH.load(Relaxed), LOWERED.load(Relaxed), reported, own_max())
 }
-fn limit_for(in_use: bool, on: bool, lowered: bool, reported: u32) -> u32 {
-    if in_use && (!on || lowered) { reported.min(2) } else { reported }
+fn limit_for(in_use: bool, on: bool, lowered: bool, reported: u32, own: u32) -> u32 {
+    match (in_use, on, lowered) {
+        (false, ..) | (true, true, false) => reported,
+        (true, false, _) => reported.min(own),
+        (true, true, true) => reported.min(2),
+    }
 }
 
 /// A frame with everything XeSS FG needs was handed over at `mult`; the one before put `shown`
@@ -270,7 +281,7 @@ fn verdict(frames: u32, good: u32) -> Option<bool> {
 
 macro_rules! desc {
     ($state:literal) => {
-        concat!("EXPERIMENTAL, may cause crashes or visual glitches. Unlocks 3x to 6x Intel XeSS Frame Generation on GeForce RTX cards.", $state).as_bytes()
+        concat!("EXPERIMENTAL, may cause crashes or visual glitches. Unlocks up to 6x Intel XeSS Frame Generation. Not tested on AMD and Intel cards yet.", $state).as_bytes()
     };
 }
 const DESC: [&[u8]; 5] = [
@@ -281,7 +292,7 @@ const DESC: [&[u8]; 5] = [
     desc!("\nIt was switched off, because the game ended early with it."),
 ];
 
-/// The menu row, or None where it must not appear: only with XeSS FG selected on a GeForce RTX.
+/// The menu row, or None where it must not appear: only with XeSS FG selected.
 pub fn toggle() -> Option<Toggle> {
     if fg::effective_backend() != fg::Backend::Xess || !possible() {
         return None;
@@ -301,7 +312,8 @@ fn toggle_for(on: bool, failed: bool, waits: bool, lowered: bool, crashed: bool)
     };
     Toggle { on: on && !failed, usable: !failed, desc: DESC[text] }
 }
-/// The player changed the switch. On: loaded in the background. Off: 2x at once.
+/// The player changed the switch. On: loaded in the background. Off: at once what
+/// the card does by itself.
 pub fn set_toggle(on: bool) {
     CRASHED.store(false, SeqCst);
     LOWERED.store(false, SeqCst);
@@ -311,14 +323,13 @@ pub fn set_toggle(on: bool) {
 }
 
 pub fn selftest() -> bool {
-    use Family::*;
-    let cards = [Turing, Ampere, Ada, Native].into_iter().all(rtx) && !rtx(Other);
     // without it Intel's own maximum counts (4x on Arc); with it the switch and the check do
-    let limits = limit_for(false, false, false, 4) == 4
-        && limit_for(false, true, true, 4) == 4
-        && limit_for(true, true, false, 6) == 6
-        && limit_for(true, false, false, 6) == 2
-        && limit_for(true, true, true, 6) == 2;
+    let limits = limit_for(false, false, false, 4, 4) == 4
+        && limit_for(false, true, true, 4, 4) == 4
+        && limit_for(true, true, false, 6, 2) == 6
+        && limit_for(true, false, false, 6, 2) == 2
+        && limit_for(true, false, true, 6, 4) == 4
+        && limit_for(true, true, true, 6, 4) == 2;
     let checks = verdict(119, 119).is_none() && verdict(130, 120) == Some(true) && verdict(899, 119).is_none() && verdict(900, 119) == Some(false);
     let row = |t: Toggle| (t.on, t.usable, t.desc);
     let menu = row(toggle_for(false, false, false, false, false)) == (false, true, DESC[0])
@@ -326,6 +337,6 @@ pub fn selftest() -> bool {
         && row(toggle_for(true, true, false, false, false)) == (false, false, DESC[2])
         && row(toggle_for(true, false, false, true, false)) == (true, true, DESC[3])
         && row(toggle_for(false, false, false, false, true)) == (false, true, DESC[4]);
-    log(&format!("SELFTEST xess-unlock: cards={cards} limits={limits} checks={checks} menu={menu}"));
-    cards && limits && checks && menu
+    log(&format!("SELFTEST xess-unlock: limits={limits} checks={checks} menu={menu}"));
+    limits && checks && menu
 }

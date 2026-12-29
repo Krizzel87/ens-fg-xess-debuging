@@ -14,7 +14,7 @@ With the row off, RTX 20 / 30 get no DLSS FG and RTX 40 at most 2x. The DLL is n
 off switch. Its Streamline and NGX hooks are installed and pass calls through, and on RTX 40 NVIDIA's
 DLSS FG module is patched in memory when it loads, so the card's own 2x runs through it as well.
 
-XeSS FG 3x - 6x on every GeForce RTX card goes through the same DLL; see [below](#xess-fg).
+XeSS FG above the card's own limit goes through the same DLL; see [below](#xess-fg).
 
 ## Which cards
 
@@ -59,9 +59,10 @@ capability query. The mod therefore asks Streamline again every 300 frames up to
 
 ## XeSS FG
 
-Intel's XeSS FG makes one generated frame per rendered one on other makers' cards. With
+Intel's XeSS FG makes up to three generated frames per rendered one on Intel Arc and one on other
+makers' cards. With
 `xess_fg_unlocker=1` (default 0; the row *XeSS FG Unlocker (Experimental)*, shown with XeSS FG
-selected on a GeForce RTX) MFG-Unlocker raises that to five. `src/xess_unlock.rs`:
+selected) MFG-Unlocker raises that to five. `src/xess_unlock.rs`:
 
 1. Once XeSS FG is selected, the DLL is loaded on a thread of its own (on RTX 20 / 30 / 40 it is
    there already). It takes 2 - 3 s; the picture goes on as it was. Loaded this late it does nothing
@@ -76,10 +77,12 @@ selected on a GeForce RTX) MFG-Unlocker raises that to five. `src/xess_unlock.rs
 After a crash with it on RTX 20 / 30 / 40 (table below) it is not loaded for XeSS FG either.
 
 The file `ens-fg.xess-unlocker-check` exists while something is being tried. Still there at the next
-start = the game died with it, and the row is switched off. When loading fails, XeSS FG stays at 2x.
-`mfg_unlocker=0` also covers this. On Intel Arc XeSS FG does 2x - 4x by itself; on AMD it stays at 2x.
+start = the game died with it, and the row is switched off. When loading fails, XeSS FG goes on without it.
+`mfg_unlocker=0` also covers this. With the row off,
+XeSS FG does what the card does by itself: 2x - 4x on Intel Arc, else 2x.
 
-Tested on an RTX 5080 with a test program, not in the game yet.
+Tested on an RTX 5080. Not tested on Intel Arc and Radeon cards. On the graphics unit of a Ryzen
+processor 4x made Windows reset the graphics driver.
 
 ## When something fails
 

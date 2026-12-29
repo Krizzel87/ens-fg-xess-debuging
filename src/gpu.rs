@@ -130,6 +130,16 @@ pub fn game_family() -> Family {
     })
 }
 
+/// The game runs on an Intel card (false until its Vulkan device exists).
+pub fn game_on_intel() -> bool {
+    static INTEL: OnceLock<bool> = OnceLock::new();
+    if let Some(v) = INTEL.get() {
+        return *v;
+    }
+    let Some((vendor, _)) = ids_of(fg::PHYS_DEV.load(std::sync::atomic::Ordering::SeqCst)) else { return false };
+    *INTEL.get_or_init(|| vendor == 0x8086)
+}
+
 /// PCI vendor and device id of a physical device of the game's instance.
 fn ids_of(pd: usize) -> Option<(u32, u32)> {
     let instance = coexist::instance();

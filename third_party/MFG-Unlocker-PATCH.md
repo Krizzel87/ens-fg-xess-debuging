@@ -1,6 +1,6 @@
 # MFG-Unlocker integration copy
 
-DLSS FG on RTX 20 / 30, 3x - 6x on RTX 40, and XeSS FG 3x - 6x on GeForce RTX use the official MFG-Unlocker v1.8.1 binary from:
+DLSS FG on RTX 20 / 30, 3x - 6x on RTX 40, and XeSS FG up to 6x use the official MFG-Unlocker v1.8.1 binary from:
 
 https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip
 
