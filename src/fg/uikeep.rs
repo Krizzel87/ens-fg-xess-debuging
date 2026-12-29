@@ -385,7 +385,7 @@ fn keep(queue: usize, info: *const c_void, n: u64) -> Option<()> {
     let v = Vk::get()?;
     let mut guard = GPU.lock().ok()?;
     let hud = *HUD.lock().ok()?;
-    let fmt = swap_format();
+    let fmt = SWAP.format();
     let index = present_image(info)?.1 as usize;
     let image = *BACK.lock().ok()?.get(index)?;
     let (w, h) = (hud.w, hud.h);

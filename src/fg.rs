@@ -418,10 +418,31 @@ static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
 /// Set once FG is wired up (wrappers handed out + SL usable); checked cheaply in hot paths.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const MAX_ERRORS: u32 = 200;
-/// swap-chain image format (from vkCreateSwapchainKHR)
-static SWAP_FMT: AtomicU32 = AtomicU32::new(0);
-fn swap_format() -> u32 {
-    SWAP_FMT.load(Relaxed)
+/// The game's current swap-chain, whoever makes it (Streamline, FidelityFX or the XeSS FG bridge).
+struct SwapChain {
+    /// VkFormat; 0 = the game has had none yet
+    fmt: AtomicU32,
+    w: AtomicU32,
+    h: AtomicU32,
+    /// its images can be copied into (FPS overlay)
+    has_dst: AtomicBool,
+}
+static SWAP: SwapChain = SwapChain { fmt: AtomicU32::new(0), w: AtomicU32::new(0), h: AtomicU32::new(0), has_dst: AtomicBool::new(false) };
+impl SwapChain {
+    fn format(&self) -> u32 {
+        self.fmt.load(Relaxed)
+    }
+    fn size(&self) -> (u32, u32) {
+        (self.w.load(Relaxed), self.h.load(Relaxed))
+    }
+    fn set_format(&self, fmt: u32, colour_space: u32) {
+        self.fmt.store(fmt, Relaxed);
+        hud::note_swapchain(fmt, colour_space);
+    }
+    fn set_size(&self, w: u32, h: u32) {
+        self.w.store(w, Relaxed);
+        self.h.store(h, Relaxed);
+    }
 }
 
 fn with_frame<R>(f: impl FnOnce(&mut Frame, &Sl) -> R) -> Option<R> {
@@ -531,10 +552,10 @@ fn set_mode_raw(fr: &mut Frame, frames: u32, keep: bool) {
         color_h: 0,
         // all formats filled in: left at 0 (VK_FORMAT_UNDEFINED) Streamline logged
         // "Cannot have undefined format" ~8x per frame while FG was on (run 2026-12-09 05:06)
-        color_fmt: SWAP_FMT.load(Relaxed),
+        color_fmt: SWAP.format(),
         mvec_fmt: fr.res[1].native_format,
         depth_fmt: fr.res[0].native_format,
-        hudless_fmt: SWAP_FMT.load(Relaxed),
+        hudless_fmt: SWAP.format(),
         ui_fmt: 37, // R8G8B8A8_UNORM
         on_error: 0,
         b_reserved15: 2,
@@ -1366,19 +1387,15 @@ fn overlay_hotkey() {
 
 /// The bridge made a swap-chain: what the HUD separation needs to know.
 pub(crate) fn xefg_swapchain(w: u32, h: u32, fmt: u32, colour_space: u32, images: &[u64]) {
-    SWAP_FMT.store(fmt, Relaxed);
-    hud::note_swapchain(fmt, colour_space);
-    xefg_set_swap_size(w, h);
-    overlay::SWAP_HAS_DST.store(true, SeqCst); // the bridge adds TRANSFER_DST
+    SWAP.set_format(fmt, colour_space);
+    SWAP.set_size(w, h);
+    SWAP.has_dst.store(true, SeqCst); // the bridge adds TRANSFER_DST
     hud::note_backbuffers(images);
 }
 
 /// The hud-less image of the frame being presented: (image, VkFormat, VkImageLayout).
 pub(crate) fn xefg_hudless() -> Option<(u64, u32, u32)> {
-    if hud::disabled() || fsr::HUD_FRAME.load(Relaxed) != hud::FRAME_NO.load(Relaxed) {
-        return None;
-    }
-    Some((fsr::HUD_IMAGE.load(Relaxed), hud::HUD_FMT.load(Relaxed), hud::HUD_LAYOUT.load(Relaxed)))
+    hud::current().filter(|_| !hud::disabled()).map(|h| (h.image, h.fmt, h.layout))
 }
 
 /// Once per present. `shown` = images the one before put on the screen, for the FPS overlay.
@@ -1459,8 +1476,7 @@ pub(crate) fn xefg_image(img: u64) -> Option<(u32, u32, u32, u32)> {
 
 /// Our replacement swap-chain bypasses w_create_swapchain: the main-view filter needs the size.
 pub(crate) fn xefg_set_swap_size(w: u32, h: u32) {
-    hud::SWAP_W.store(w, Relaxed);
-    hud::SWAP_H.store(h, Relaxed);
+    SWAP.set_size(w, h);
 }
 
 /// Row-major view (row vectors, positions relative to `anchor`) and reversed-Z projection.
@@ -1645,7 +1661,7 @@ static SL_DOWN: AtomicBool = AtomicBool::new(false);
 /// unloads it, long after the device is gone, and the driver crashes on every exit.
 fn shutdown_streamline(dev: usize) {
     // only for the device the game renders with (the one it made swap-chains on)
-    if dev != crate::DEVICE.load(SeqCst) || cfg().enabled && SWAP_FMT.load(SeqCst) == 0 {
+    if dev != crate::DEVICE.load(SeqCst) || cfg().enabled && SWAP.format() == 0 {
         return;
     }
     let f = proc(SL_MODULE.load(SeqCst) as HMODULE, "slShutdown");
@@ -2290,13 +2306,10 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         // VkSwapchainCreateInfoKHR: sType 1000001000 @0, imageFormat @0x24, imageColorSpace @0x28
         let mut b = [0u8; 0x2c];
         if safe_read(ci as usize, &mut b) && u32_at(&b, 0) == 1000001000 {
-            let fmt = u32_at(&b, 0x24);
-            SWAP_FMT.store(fmt, Relaxed);
-            hud::note_swapchain(fmt, u32_at(&b, 0x28));
+            SWAP.set_format(u32_at(&b, 0x24), u32_at(&b, 0x28));
             let mut e = [0u8; 8];
             if safe_read(ci as usize + 0x2c, &mut e) {
-                hud::SWAP_W.store(u32_at(&e, 0), Relaxed);
-                hud::SWAP_H.store(u32_at(&e, 4), Relaxed);
+                SWAP.set_size(u32_at(&e, 0), u32_at(&e, 4));
             }
         }
     });
@@ -2448,7 +2461,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                         unsafe { out.write_unaligned(h) };
                     }
                     // FidelityFX keeps our TRANSFER_DST in the image usage (FPS overlay)
-                    overlay::SWAP_HAS_DST.store(added_dst || (u32_at(&bytes, 0x38) & 2) != 0, SeqCst);
+                    SWAP.has_dst.store(added_dst || (u32_at(&bytes, 0x38) & 2) != 0, SeqCst);
                     log(&format!("FG: vkCreateSwapchainKHR -> FidelityFX swap-chain {h:#x}"));
                     return 0;
                 }
@@ -2610,7 +2623,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             log(&format!("FG: swap-chain {h:#x} created (oldSwapchain {old:#x}); alive: {:x?}", *g));
         }
     }
-    overlay::SWAP_HAS_DST.store(has_dst, SeqCst);
+    SWAP.has_dst.store(has_dst, SeqCst);
     let streak = realsc::fail_streak();
     if r == 0 || realsc::log_failure(streak) {
         log(&format!("FG: vkCreateSwapchainKHR -> {r} ({})", realsc::vk_result_name(r)));
@@ -2775,7 +2788,7 @@ pub fn note_input_problem(what: &str) {
     }
 }
 pub fn swap_size() -> Option<(u32, u32)> {
-    let (w, h) = (hud::SWAP_W.load(Relaxed), hud::SWAP_H.load(Relaxed));
+    let (w, h) = SWAP.size();
     (w > 0 && h > 0).then_some((w, h))
 }
 

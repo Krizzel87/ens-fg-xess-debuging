@@ -111,8 +111,6 @@ static DISABLED: AtomicBool = AtomicBool::new(false);
 /// hud-less target creation failed: retried from this frame on (FRAME_NO), given up after 3 tries
 static RES_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 static RES_FAILS: AtomicU32 = AtomicU32::new(0);
-pub static SWAP_W: AtomicU32 = AtomicU32::new(0);
-pub static SWAP_H: AtomicU32 = AtomicU32::new(0);
 /// vkGetPhysicalDeviceMemoryProperties as resolved for the game
 static GET_MEM_PROPS: AtomicUsize = AtomicUsize::new(0);
 
@@ -364,7 +362,7 @@ unsafe extern "system" fn w_update_tmpl_khr(dev: usize, set: u64, tmpl: u64, dat
 /// VkWriteDescriptorSet (0x40 bytes): dstSet @0x10, dstBinding @0x18, count @0x20, type @0x24,
 /// pImageInfo @0x28 (sampler, view, layout: 0x18 each), pBufferInfo @0x30 (buffer, offset, range).
 unsafe extern "system" fn w_update_sets(dev: usize, nw: u32, pw: *const u8, nc: u32, pc: *const c_void) {
-    if nw > 0 && !pw.is_null() && !DISABLED.load(Relaxed) && SWAP_FMT.load(Relaxed) == 64 {
+    if nw > 0 && !pw.is_null() && !DISABLED.load(Relaxed) && SWAP.format() == 64 {
         let _ = catch_unwind(|| scan_writes(nw, pw as usize));
     }
     // VkCopyDescriptorSet (0x38): dstSet @0x20, dstBinding @0x28 -- a copy into a tracked set
@@ -532,7 +530,7 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     // FPS overlay: drawn into the game's UI image right before the composite reads it, so it is
     // composited like the HUD and tagged as UI for frame generation.
     if pending_has(cmd) && super::overlay::visible() {
-        let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
+        let (w, h) = SWAP.size();
         if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) {
             let _ = catch_unwind(|| {
                 let p = pending_get(cmd)?;
@@ -552,7 +550,7 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     unsafe { std::mem::transmute::<usize, F>(horig(H_DISPATCH))(cmd, x, y, z) };
     if pending_has(cmd) {
         let p = pending_take(cmd);
-        let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
+        let (w, h) = SWAP.size();
         if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() && effective_backend() != Backend::Off {
             if let Some(p) = p {
                 if catch_unwind(AssertUnwindSafe(|| replay(&p, x, y))).is_err() {
@@ -909,7 +907,7 @@ fn replay(p: &Pending, x: u32, y: u32) {
         disable("device functions unavailable");
         return;
     };
-    let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
+    let (w, h) = SWAP.size();
     if FRAME_NO.load(Relaxed) < RES_RETRY_AT.load(Relaxed) {
         return; // the hud-less target failed recently: no HUD tags until the retry
     }
@@ -1008,14 +1006,17 @@ pub(super) struct HudImg {
     /// VkImageUsageFlags it was created with
     pub usage: u32,
 }
-/// format / layout of the hud-less image last written (fsr.rs describes it to FidelityFX)
-pub(super) static HUD_FMT: AtomicU32 = AtomicU32::new(0);
-pub(super) static HUD_LAYOUT: AtomicU32 = AtomicU32::new(0);
+/// The hud-less image last written, and the frame (FRAME_NO) it belongs to.
+static WRITTEN: Mutex<Option<(u64, HudImg)>> = Mutex::new(None);
 fn publish(h: HudImg) {
-    HUD_FMT.store(h.fmt, Relaxed);
-    HUD_LAYOUT.store(h.layout, Relaxed);
-    super::fsr::HUD_IMAGE.store(h.image, Relaxed);
-    super::fsr::HUD_FRAME.store(FRAME_NO.load(Relaxed), Relaxed);
+    if let Ok(mut g) = WRITTEN.lock() {
+        *g = Some((FRAME_NO.load(Relaxed), h));
+    }
+}
+/// The hud-less image of the frame being presented, if it was written for this very frame
+/// (Streamline got it as a tag already: `tag_hud`).
+pub(super) fn current() -> Option<HudImg> {
+    WRITTEN.lock().ok()?.filter(|(frame, _)| *frame == FRAME_NO.load(Relaxed)).map(|(_, h)| h)
 }
 
 #[cfg(feature = "testhooks")]
@@ -1115,7 +1116,7 @@ static LOGGED_MODE: AtomicBool = AtomicBool::new(false);
 
 /// fg.rs: the images of a swap-chain as the game receives them.
 pub(super) fn note_backbuffers(images: &[u64]) {
-    let (w, h, fmt) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed), super::swap_format());
+    let ((w, h), fmt) = (SWAP.size(), SWAP.format());
     if let Ok(mut g) = BB.lock() {
         // the images of an older swap-chain stay known until the game destroys their views
         // (a pass can only find them through a view); a size check guards every copy anyway
@@ -1336,7 +1337,7 @@ fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
         return; // the game clears / overwrites the back buffer here: not the UI yet
     }
     let Some(bb) = bb_image(img) else { return };
-    let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
+    let (w, h) = SWAP.size();
     if layout == LAYOUT_UNDEFINED || layout == LAYOUT_PREINIT || bb.w != w || bb.h != h || w == 0 {
         sdr_skip(&format!("back buffer {img:#x} {}x{} layout {layout} (swap-chain {w}x{h})", bb.w, bb.h));
         return;

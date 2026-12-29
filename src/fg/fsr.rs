@@ -575,9 +575,6 @@ static SHOWN: AtomicU32 = AtomicU32::new(0);
 static CHAIN_HANDLE: AtomicU64 = AtomicU64::new(0);
 /// FG context for the frame generation callback (0 while none)
 static FG_CTX: AtomicUsize = AtomicUsize::new(0);
-/// hud.rs: frame number (hud::FRAME_NO) the hud-less image was last written + the image
-pub static HUD_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-pub static HUD_IMAGE: AtomicU64 = AtomicU64::new(0);
 
 pub fn fail(why: &str) {
     if !FAILED.swap(true, SeqCst) {
@@ -1403,15 +1400,12 @@ pub fn present(queue: usize, info: *const c_void, sc: u64) -> Option<i32> {
     }
     // hud-less colour: only if hud.rs wrote it for this very frame, in this swap-chain's format
     // (HDR: left in GENERAL by a compute pass; SDR: SHADER_READ_ONLY after a copy, read-only)
-    let hfmt = super::hud::HUD_FMT.load(Relaxed);
-    let hudless = if c.hudless && generate && hfmt == c.fmt && HUD_FRAME.load(Relaxed) == super::hud::FRAME_NO.load(Relaxed) {
-        if super::hud::HUD_LAYOUT.load(Relaxed) == 1 {
-            tex(HUD_IMAGE.load(Relaxed), surface_format(hfmt), c.w, c.h, USAGE_UAV, STATE_UAV)
-        } else {
-            tex(HUD_IMAGE.load(Relaxed), surface_format(hfmt), c.w, c.h, 0, STATE_READ)
+    let hudless = match super::hud::current() {
+        Some(i) if c.hudless && generate && i.fmt == c.fmt => {
+            let (usage, state) = if i.layout == 1 { (USAGE_UAV, STATE_UAV) } else { (0, STATE_READ) };
+            tex(i.image, surface_format(i.fmt), c.w, c.h, usage, state)
         }
-    } else {
-        FfxRes::default()
+        _ => FfxRes::default(),
     };
     // every switch of frameGenerationEnabled makes FidelityFX wait for the GPU: count them
     static LAST_GEN: AtomicBool = AtomicBool::new(false);
