@@ -116,6 +116,7 @@ struct State {
     bool stuck{};      // Vulkan did not get the window back: this output stays, without XeSS FG
     bool fgFailed{};   // XeFG does not work: Vulkan for the rest of the session
     uint32_t interpolated{1};  // for the next output: generated images per frame
+    bool hangs{};      // D3D12 did not finish its work: what it uses is never freed
     int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
     uint64_t dataRetryAt{};  // no memory for depth / motion: not tried again before this frame
     int rebuilds{};    // outputs given up because XeSS FG broke down
@@ -282,17 +283,34 @@ bool last_present_failed(VkResult& result) {
     return true;
 }
 
+// The Vulkan device is lost and signals nothing any more: D3D12 must not go on waiting for it.
+void vulkan_lost() {
+    State& s = S();
+    if (s.toD3d.d3d12) static_cast<ID3D12Fence*>(s.toD3d.d3d12)->Signal(s.toD3dValue);
+}
+
+// A graphics card that hangs is reset by Windows within a few seconds: the device is lost then and
+// the wait ends. Only if not even that happens is nothing freed any more: the card may still use it.
 void wait_presenter_idle() {
     present_thread().drain();
     Presenter* p = S().presenter.get();
-    if (!p) return;
+    if (!p || S().hangs) return;
     auto* q = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(S().bridge));
     q->Signal(p->done.Get(), ++p->doneValue);
-    if (!wait_done(*p, p->doneValue, 2000)) logf("D3D12 antwortet nicht (Warten nach 2 s abgebrochen)");
+    if (wait_done(*p, p->doneValue, 15000)) return;
+    S().hangs = S().fgFailed = true;
+    logf("D3D12 does not answer (waited 15 s): XeSS FG is off for this session, its memory is not freed");
 }
 
 void free_data(Slot& t) {
     State& s = S();
+    if (s.hangs) {  // left to the GPU
+        t.depth = t.motion = t.hud = {};
+        t.depthBuffer = VK_NULL_HANDLE;
+        t.depthMemory = VK_NULL_HANDLE;
+        t.depthW = t.depthH = t.motionW = t.motionH = 0;
+        return;
+    }
     const VkDevice dev = s.init.device;
     ensx_destroy_image(s.bridge, &t.depth);
     ensx_destroy_image(s.bridge, &t.motion);
@@ -306,6 +324,12 @@ void free_data(Slot& t) {
 
 void free_swap(Swap& sw) {
     State& s = S();
+    if (s.hangs) {  // left to the GPU, the command lists in the slots as well
+        new std::vector<Slot>(std::move(sw.slots));
+        sw.slots.clear();
+        sw.pool = VK_NULL_HANDLE;
+        return;
+    }
     const VkDevice dev = s.init.device;
     for (Slot& t : sw.slots) {
         if (t.image) s.vk.vkDestroyImage(dev, t.image, nullptr);
@@ -451,7 +475,11 @@ void drop_presenter() {
     State& s = S();
     if (!s.presenter) return;
     set_current(nullptr);
-    const std::unique_ptr<Presenter> p = std::move(s.presenter);
+    std::unique_ptr<Presenter> p = std::move(s.presenter);
+    if (s.hangs) {  // left to the GPU, but not in front of the game
+        ShowWindowAsync(p.release()->child, SW_HIDE);
+        return;
+    }
     p->chain.Reset();
     for (int i = 0; i < 200 && p->fg.use_count() > 1; ++i) Sleep(1);
     if (p->fg.use_count() > 1) logf("XeSS FG is still in use after 200 ms");
@@ -467,6 +495,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     last_present_failed(old);  // counts for the decision below; a lost device fails further down
     if (s.presenter) {
         wait_presenter_idle();
+        if (s.hangs) return false;
         if (s.presenter->fg) s.presenter->fg->disable();
         const bool broken = s.presenter->fg && s.presenter->fg->broken();
         if (broken && ++s.rebuilds > 3) { logf("XeSS FG broke down again"); return false; }
@@ -536,7 +565,7 @@ void leave_window() {
     wait_presenter_idle();
     VkResult ignored = VK_SUCCESS;
     last_present_failed(ignored);
-    if (s.presenter->fg) s.presenter->fg->disable();
+    if (s.presenter->fg && !s.hangs) s.presenter->fg->disable();
     drop_presenter();
     for (auto& [h, sw] : s.swaps) sw->retired = true;
     g_state = s.fgFailed ? -1 : 0;
@@ -718,7 +747,10 @@ VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchain
     // The three calls into ens-fg run without the lock: it waits for the GPU and destroys swap-chains.
     const int wanted = hwnd && s.init.wanted ? s.init.wanted() : 1;
     if (wanted <= 0) hwnd = nullptr;
-    if (hwnd && !holding && s.init.release) s.init.release(dev, ci->oldSwapchain, a);
+    if (hwnd && !holding && s.init.release) {
+        s.init.release(dev, ci->oldSwapchain, a);
+        if (s.init.wanted && s.init.wanted() <= 0) hwnd = nullptr;  // it found the device lost
+    }
     VkSwapchainCreateInfoKHR mine = *ci;
     {
         std::lock_guard<std::mutex> l(s.mx);
@@ -808,6 +840,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64
             si.pSignalSemaphores = &semaphore;
             const auto shared = queue_lock();
             VkResult r = s.vk.vkQueueSubmit(q, 1, &si, fence);
+            if (r == VK_ERROR_DEVICE_LOST) vulkan_lost();
             if (r != VK_SUCCESS) return r;
             sw->next = (i + 1) % static_cast<uint32_t>(sw->slots.size());
             *index = i;
@@ -863,6 +896,7 @@ bool make_data(Slot& t, const EnsxFrame& f) {
         t.motionH == f.motionHeight)
         return true;
     wait_presenter_idle();
+    if (s.hangs) return false;
     free_data(t);
     if (ensx_create_image(s.bridge, f.depthWidth, f.depthHeight, VK_FORMAT_R32_SFLOAT, &t.depth) != 0 ||
         ensx_create_image(s.bridge, f.motionWidth, f.motionHeight, VK_FORMAT_R16G16_SFLOAT, &t.motion) != 0) {
@@ -1160,6 +1194,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             if (fg) fg->submitEnd();
             if (vr != VK_SUCCESS) {
                 logf("vkQueueSubmit beim Present -> %d", vr);
+                if (vr == VK_ERROR_DEVICE_LOST) vulkan_lost();
                 result = vr;
             } else if (result == VK_SUCCESS) {
                 s.toD3dValue = value;
@@ -1224,14 +1259,16 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
         std::lock_guard<std::mutex> l(s.mx);
         if (s.ready && dev == s.init.device) {
             if (s.bridge) {
-                s.vk.vkDeviceWaitIdle(dev);
+                if (s.vk.vkDeviceWaitIdle(dev) == VK_ERROR_DEVICE_LOST) vulkan_lost();
                 wait_presenter_idle();
                 for (auto& [h, sw] : s.swaps) free_swap(*sw);
                 s.swaps.clear();
                 drop_presenter();
                 g_state = 0;
-                ensx_destroy_fence(s.bridge, &s.toD3d);
-                ensx_destroy(s.bridge);
+                if (!s.hangs) {
+                    ensx_destroy_fence(s.bridge, &s.toD3d);
+                    ensx_destroy(s.bridge);
+                }
                 s.bridge = nullptr;
             }
             logf("Geraet wird beendet, %llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));

@@ -33,6 +33,15 @@ $cases = @(
     @{ Name = "threads"; Lane = 1; Frames = 1700; Ini = "fg_backend=3", "fg_mode=2", "fg_test_cycle=130"; Env = @{ WORKER = "1" }
         Want = "TEST: XeSS FG -> FSR FG", "TEST: XeSS FG -> DLSS FG", "TEST: XeSS FG -> Off"; Never = , "still in use after"; Out = "worker: \d{4,} submits" }
     @{ Name = "giveup"; Lane = 1; Frames = 600; Ini = , "fg_backend=2"; Env = @{ ENS_GIVE_UP = "300" }; Want = , "FSR: generating \(frame 32" }
+    # the driver scales every other swap-chain up to the window, as in the game's fullscreen
+    @{ Name = "scaling"; Lane = 1; Frames = 1500; Ini = "fg_backend=2", "fg_test_cycle=310"; Env = @{ SCALING = "1"; RESIZE = "70" }
+        Want = , "FSR: generating \(frame 32"; Out = "rebuilt \d\d times" }
+    # the graphics card gives up while FSR FG's swap-chain is replaced by the next one of FSR FG;
+    # and while XeSS FG takes the window over
+    @{ Name = "lost"; Lane = 1; Uncounted = $true; Frames = 600; Ini = , "fg_backend=2"; Env = @{ ENS_LOST = "2"; RESIZE = "200" }
+        Want = "the graphics device is lost", "VK_ERROR_DEVICE_LOST to the game"; Out = "told that the device is lost" }
+    @{ Name = "lostxess"; Lane = 1; Uncounted = $true; Frames = 600; Ini = "fg_backend=1", "fg_test_cycle=100"; Env = @{ ENS_LOST = "xess" }
+        Want = "-> XeSS FG", "the graphics device is lost", "VK_ERROR_DEVICE_LOST to the game"; Never = , "XeSS FG output"; Out = "told that the device is lost" }
     @{ Name = "xess6"; Lane = 2; Frames = 1000; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Want = "6x works", $x6 }
     @{ Name = "nounlock"; Lane = 2; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "none"; Want = , $x2; Never = , "x works" }
     @{ Name = "wrongdll"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "libxell.dll"; Want = "XeSS FG stays at 2x", $x2; Never = , "x works" }
@@ -85,7 +94,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()

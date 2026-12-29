@@ -203,8 +203,11 @@ int main(int c, char** v) {
   auto gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(m, "vkGetInstanceProcAddr");
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.apiVersion = VK_API_VERSION_1_3;
-  const char* ie[] = {"VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace"};
-  VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app, 0, 0, 3, ie};
+  // every other swap-chain smaller than the window and scaled up by the driver, like the game's in fullscreen
+  static const bool SCALING = getenv("SCALING");
+  const char* ie[] = {"VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace",
+                      "VK_KHR_get_surface_capabilities2", "VK_EXT_surface_maintenance1"};
+  VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app, 0, 0, SCALING ? 5u : 3u, ie};
   VkInstance inst;
   VK(((PFN_vkCreateInstance)gipa(0, "vkCreateInstance"))(&ic, 0, &inst));
 #define L(n)                                  \
@@ -233,8 +236,12 @@ int main(int c, char** v) {
   f12.timelineSemaphore = 1;
   f12.bufferDeviceAddress = 1;
   f12.descriptorIndexing = 1;
-  const char* de[] = {"VK_KHR_swapchain", "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
-  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, worker ? 2u : 1u, qc, 0, 0, 3, de};
+  VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+  fm.swapchainMaintenance1 = 1;
+  if (SCALING) f13.pNext = &fm;
+  const char* de[] = {"VK_KHR_swapchain", "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32",
+                      "VK_EXT_swapchain_maintenance1"};
+  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, worker ? 2u : 1u, qc, 0, 0, SCALING ? 4u : 3u, de};
   VK(vkCreateDevice(pd, &dc, 0, &dev));
   auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
 #define L2(n)                                                                                                       \
@@ -284,7 +291,8 @@ int main(int c, char** v) {
         vkDestroyImage(dev, g->i, 0);
         vkFreeMemory(dev, g->m, 0);
       }
-    if (w != W || h != H) SetWindowPos(hw, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const bool scaled = SCALING && rebuilt % 2 == 1;
+    if (!scaled && (w != W || h != H)) SetWindowPos(hw, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     W = w;
     H = h;
     bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
@@ -306,8 +314,20 @@ int main(int c, char** v) {
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     ci.oldSwapchain = sw;
+    VkSwapchainPresentScalingCreateInfoEXT ps{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT};
+    ps.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
+    if (scaled) ci.pNext = &ps;
     VkSwapchainKHR nw{};
-    VK(vkCreateSwapchainKHR(dev, &ci, 0, &nw));
+    const VkResult made = vkCreateSwapchainKHR(dev, &ci, 0, &nw);
+    if (made == VK_ERROR_DEVICE_LOST && getenv("ENS_LOST")) {  // the end the game would make
+      if (sw) vkDestroySwapchainKHR(dev, sw, 0);
+      vkDestroySurfaceKHR(inst, su, 0);
+      vkDestroyDevice(dev, 0);
+      printf("told that the device is lost\n");
+      fflush(stdout);
+      ExitProcess(0);
+    }
+    VK(made);
     if (sw) vkDestroySwapchainKHR(dev, sw, 0);
     sw = nw;
     n = 16;

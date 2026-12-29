@@ -38,6 +38,7 @@ pub(super) unsafe extern "system" fn w_create_image(dev: usize, ci: *const c_voi
         let _ = catch_unwind(|| {
             let mut b = [0u8; 0x40];
             let img = safe_read_u64(out as usize).unwrap_or(0);
+            hud::forget_backbuffer(img);
             if img == 0 || !safe_read(ci as usize, &mut b) || u32_at(&b, 0) != 14 {
                 return;
             }
@@ -62,6 +63,7 @@ pub(super) unsafe extern "system" fn w_destroy_image(dev: usize, img: u64, alloc
     let _ = catch_unwind(|| overlay::on_destroy_image(img));
     forget_texture(img);
     let _ = catch_unwind(|| {
+        hud::forget_backbuffer(img);
         if let Ok(mut g) = IMAGES.lock() {
             if let Some(m) = g.as_mut() {
                 m.remove(&img);

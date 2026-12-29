@@ -435,11 +435,18 @@ unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Fra
     filled
 }
 
+/// The bridge had the window since the last call of this.
+pub(super) fn take_had_window() -> bool {
+    HAD_WINDOW.swap(false, SeqCst)
+}
+static HAD_WINDOW: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, images: *const u64, count: u32) {
     let _ = catch_unwind(|| {
         if images.is_null() {
             return;
         }
+        HAD_WINDOW.store(true, SeqCst);
         // SAFETY: the bridge passes `count` image handles, valid during the call.
         let images = unsafe { std::slice::from_raw_parts(images, count as usize) };
         SWAP.set_format(format, colour_space);
@@ -457,7 +464,7 @@ unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, i
 /// The bridge asks for each new swap-chain: through XeSS FG?
 /// 0 = no, else with this many generated images per frame (at most what the GPU can do).
 unsafe extern "C" fn wanted() -> i32 {
-    catch_unwind(|| if wanted_output() == Output::XeFG { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }).unwrap_or(0)
+    catch_unwind(|| if wanted_output() == Output::XeFG && !gpu::lost() { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }).unwrap_or(0)
 }
 
 /// XeSS FG takes over: DLSS-G and FidelityFX end. The last Vulkan swap-chain stays alive below the

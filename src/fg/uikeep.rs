@@ -387,6 +387,10 @@ fn present_image(info: *const c_void) -> Option<(u64, u32)> {
 
 /// The images of the metered batch that starts with this present, if one does.
 fn present_batch(info: *const c_void) -> Option<u32> {
+    present_config(info).map(|(n, _)| n)
+}
+/// (images of the batch, the driver's presentConfigFeedback: 0 = it paces them) of a present.
+fn present_config(info: *const c_void) -> Option<(u32, u32)> {
     let mut next = safe_read_u64(info as usize + 8)? as usize;
     for _ in 0..8 {
         let mut b = [0u8; 0x18];
@@ -394,11 +398,29 @@ fn present_batch(info: *const c_void) -> Option<u32> {
             break;
         }
         if u32_at(&b, 0) == ST_PRESENT_CONFIG {
-            return Some(u32_at(&b, 0x10));
+            return Some((u32_at(&b, 0x10), u32_at(&b, 0x14)));
         }
         next = u64_at(&b, 8) as usize;
     }
     None
+}
+
+/// After the real present: for the log, does the graphics card pace the images? Asked until it has
+/// said so 30 times in a row.
+pub fn real_presented(info: *const c_void) {
+    static METERED: AtomicU32 = AtomicU32::new(0);
+    if !ON.load(Relaxed) || METERED.load(Relaxed) > 30 {
+        return;
+    }
+    match present_config(info) {
+        Some((n, 0)) if n >= 3 => {
+            if METERED.fetch_add(1, Relaxed) == 30 {
+                log("FG-UI: the graphics card paces the images (flip metering), they come in batches");
+            }
+        }
+        Some((n, _)) if n >= 3 => METERED.store(0, Relaxed),
+        _ => {}
+    }
 }
 
 // ------------------------------------------------------------------ the game's present
@@ -564,18 +586,8 @@ pub fn real_present(queue: usize, info: *const c_void) {
         BATCH.set(0);
         return;
     }
-    let waited = FRESH.get() != 0;
     let batch = present_batch(info);
     let frame = generated_of(batch);
-    if frame != 0 && batch.is_none() {
-        static METERED: AtomicU32 = AtomicU32::new(0);
-        if waited {
-            METERED.fetch_and(1 << 31, Relaxed); // not one after the other: told or not stays
-        } else if METERED.fetch_add(1, Relaxed) == 30 {
-            METERED.store(1 << 31, Relaxed);
-            log("FG-UI: the graphics card paces the images (flip metering), they come in batches");
-        }
-    }
     if frame == 0 {
         if second_real() && MISSED.fetch_add(1, Relaxed) == 100 {
             log("FG-UI: 100 images were shown whose game frame is not known: they keep the UI as DLSS makes it");

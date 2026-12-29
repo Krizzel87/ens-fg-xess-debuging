@@ -26,9 +26,28 @@ pub(super) fn put64(b: &mut [u8], o: usize, v: u64) {
     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+pub(super) const DEVICE_LOST: i32 = -4;
+static LOST: AtomicBool = AtomicBool::new(false);
+/// The graphics card gave up on the game's device (seen by `wait_idle`): nothing new may be made on
+/// it, the driver can crash in that.
+pub(super) fn lost() -> bool {
+    LOST.load(SeqCst)
+}
+
 /// Waits until the game's device is idle: the call's result, None without the Vulkan functions.
 pub(super) fn wait_idle() -> Option<i32> {
-    Vk::get().map(|v| vk!(v.wait_idle, fn(usize) -> i32, v.dev))
+    let v = Vk::get()?;
+    let t = std::time::Instant::now();
+    let r = vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+    #[cfg(feature = "testhooks")]
+    let r = super::testhooks::lost_device(r);
+    let ms = t.elapsed().as_millis();
+    if r == DEVICE_LOST && !LOST.swap(true, SeqCst) {
+        log(&format!("GPU: the graphics device is lost (vkDeviceWaitIdle -> {r} after {ms} ms): the graphics card stopped with an error, the game has to end"));
+    } else if r != 0 && r != DEVICE_LOST || ms >= 500 {
+        log(&format!("GPU: vkDeviceWaitIdle -> {r} after {ms} ms"));
+    }
+    Some(r)
 }
 
 pub(super) struct Vk {

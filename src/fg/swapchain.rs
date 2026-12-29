@@ -555,6 +555,18 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             }
         }
     }
+    // a lost device: the game gets to know it from us; making a swap-chain on it crashes in the driver
+    let give_up = || {
+        if !out.is_null() && crate::writable(out as usize, 8) {
+            // SAFETY: the game's output pointer for the new handle, checked writable.
+            unsafe { out.write_unaligned(0) };
+        }
+        log("FG: no new swap-chain: the graphics device is lost -> VK_ERROR_DEVICE_LOST to the game");
+        gpu::DEVICE_LOST
+    };
+    if gpu::lost() {
+        return give_up();
+    }
     let mut switching = false;
     // the real swap-chain of a FidelityFX swap-chain the game dropped (fsr::teardown_keep_window):
     // the new swap-chain takes the window over from it, then it is destroyed
@@ -581,7 +593,14 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             if old_ffx {
                 fsr::teardown_keep_window(dev, "the game re-creates its swap-chain");
             }
-            gpu::wait_idle();
+            if gpu::wait_idle() == Some(gpu::DEVICE_LOST) {
+                // the old FidelityFX one is gone, the game's own destroy of it does nothing then
+                if old_ffx {
+                    dead_add(old);
+                    live_remove(old);
+                }
+                return give_up();
+            }
             // no present reaches Streamline while FidelityFX has the window: DLSS-G would stay
             // loaded all that time
             if want_ffx {
@@ -711,6 +730,17 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         }
     };
     clear_out();
+    // the window comes from another frame generation: the device may have been lost since, or in the
+    // failed attempt to make a FidelityFX swap-chain
+    if (switching || xefg::take_had_window()) && gpu::wait_idle() == Some(gpu::DEVICE_LOST) {
+        if let Some((d, sc)) = real_old {
+            fsr::put_retired(d, sc);
+        }
+        if let Some(d) = retire {
+            hold_back(d);
+        }
+        return give_up();
+    }
     // SAFETY: Streamline's vkCreateSwapchainKHR, with the game's struct or our full copy of it.
     let create = |info: &SwapchainInfo, changed: bool| unsafe { f(dev, if changed { info.as_ptr() } else { ci }, alloc, out) };
     let mut before = realsc::create_counts();
@@ -726,7 +756,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         info.old = 0;
     }
     let mut has_dst = r == 0;
-    if r != 0 && added_dst {
+    if r != 0 && r != gpu::DEVICE_LOST && !gpu::lost() && added_dst {
         log(&format!("FG: vkCreateSwapchainKHR with TRANSFER_DST -> {r}; retrying with the game's usage flags"));
         info.usage &= !USAGE_TRANSFER_DST;
         // the failed create retired its oldSwapchain: it must not be named a second time
@@ -794,7 +824,9 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
                 }
                 break;
             }
-            gpu::wait_idle();
+            if gpu::wait_idle() == Some(gpu::DEVICE_LOST) {
+                return give_up();
+            }
             std::thread::sleep(std::time::Duration::from_millis(100 * attempt as u64));
             clear_out();
             before = realsc::create_counts();

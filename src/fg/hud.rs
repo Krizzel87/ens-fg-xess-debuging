@@ -1118,8 +1118,8 @@ static LOGGED_MODE: AtomicBool = AtomicBool::new(false);
 pub(super) fn note_backbuffers(images: &[u64]) {
     let ((w, h), fmt) = (SWAP.size(), SWAP.format());
     if let Ok(mut g) = BB.lock() {
-        // the images of an older swap-chain stay known until the game destroys their views
-        // (a pass can only find them through a view); a size check guards every copy anyway
+        // the images of an older swap-chain stay known until their handle value comes back for
+        // something else (forget_backbuffer)
         g.retain(|b| !images.contains(&b.image));
         for &i in images.iter().filter(|i| **i != 0) {
             g.push(BbImage { image: i, w, h, fmt });
@@ -1127,6 +1127,25 @@ pub(super) fn note_backbuffers(images: &[u64]) {
         let n = g.len();
         if n > 32 {
             g.drain(..n - 32);
+        }
+    }
+}
+
+/// `image` is a new image of the game, or gone: no back buffer (any more). The driver gives the
+/// handle value of a destroyed swap-chain image to the next image; taken for a back buffer it would
+/// be copied in the size of the swap-chain, whatever its own size is.
+pub(super) fn forget_backbuffer(image: u64) {
+    let known = BB.lock().map(|mut g| {
+        let n = g.len();
+        g.retain(|b| b.image != image);
+        g.len() != n
+    });
+    if known.unwrap_or(false) {
+        for (view, img) in BB_VIEWS.iter().zip(&BB_VIEW_IMG) {
+            if img.load(SeqCst) == image {
+                img.store(0, SeqCst);
+                view.store(0, SeqCst);
+            }
         }
     }
 }
@@ -1542,4 +1561,24 @@ fn selftest_sdr() -> bool {
     })
     .is_none();
     classic && other && dynamic && resumed && v2 && gone
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_handle_is_no_back_buffer() {
+        note_backbuffers(&[0x71, 0x72]);
+        sdr_note_view(0x81, 0x71);
+        sdr_note_view(0x82, 0x72);
+        assert_eq!(view_image(0x81), Some(0x71));
+        // 0x71 comes back as another image of the game
+        forget_backbuffer(0x71);
+        sdr_note_view(0x83, 0x71);
+        assert!(bb_image(0x71).is_none() && view_image(0x81).is_none() && view_image(0x83).is_none());
+        assert_eq!(view_image(0x82), Some(0x72));
+        sdr_forget_view(0x82);
+        forget_backbuffer(0x72);
+    }
 }

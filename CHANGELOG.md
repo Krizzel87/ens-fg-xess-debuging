@@ -17,6 +17,10 @@ version plus every version committed since the previous release tag
 ### Fixed
 - DLSS FG: lists in the settings left traces when scrolling.
 - FSR FG: the game could crash when the window size changed.
+- SDR: after a change of the window size, frame generation could be given a wrong picture as the one
+  without the UI.
+- When the graphics driver stops with an error while the window or the frame generation changes, the
+  mod passes the error on to the game. It used to go on, and the game crashed inside the driver.
 - `dlssg=0` in `ens-fg.ini` switched off all frame generation and the hotkeys, not only DLSS FG.
 - A DLSS version older than the mod's, chosen with DLSS Swapper, was replaced again by the next update
   of this mod. (After this update: choose another version, start the game once, then choose yours again.)

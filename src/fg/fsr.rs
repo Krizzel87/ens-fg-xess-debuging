@@ -365,6 +365,13 @@ pub fn take_retired() -> Option<(usize, u64)> {
     RETIRED.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Gives it back: the next swap-chain, or the end of the device, takes care of it.
+pub fn put_retired(dev: usize, sc: u64) {
+    if let Ok(mut g) = RETIRED.lock() {
+        g.get_or_insert((dev, sc));
+    }
+}
+
 /// Destroys a real swap-chain with the System32 loader's function.
 pub fn destroy_real(dev: usize, sc: u64, why: &str) {
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
@@ -1119,7 +1126,12 @@ pub fn teardown(dev: usize, why: &str) {
         log(&format!("FSR: destroying the FidelityFX swap-chain ({why})"));
         let Some(f) = ffx() else { return };
         // stop generation first: waits for queued presents and ends the presenter thread
-        let _ = configure(f, &c, false, FfxRes::default());
+        let t = std::time::Instant::now();
+        let off = configure(f, &c, false, FfxRes::default());
+        let ms = t.elapsed().as_millis();
+        if off != 0 || ms >= 500 {
+            log(&format!("FSR: frame generation off -> {off} after {ms} ms"));
+        }
         gpu::wait_idle();
         FG_CTX.store(0, SeqCst);
         let mut fc = c.fg_ctx;
@@ -1127,7 +1139,7 @@ pub fn teardown(dev: usize, why: &str) {
         // SAFETY: our contexts, destroyed once, frame generation first (FidelityFX order).
         let (a, b) = in_sl(|| unsafe { ((f.destroy)(&mut fc, 0), (f.destroy)(&mut sc, 0)) });
         vk!(c.f.destroy, fn(usize, u64, usize, usize), dev, c.handle, 0, 0);
-        log(&format!("FSR: contexts destroyed ({a}/{b}), swap-chain destroyed"));
+        log(&format!("FSR: contexts destroyed ({a}/{b}), swap-chain destroyed ({} ms in all)", t.elapsed().as_millis()));
         SHOWN.store(0, Relaxed);
     });
 }

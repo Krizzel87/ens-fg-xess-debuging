@@ -359,6 +359,7 @@ unsafe extern "system" fn r_present(queue: usize, info: *const c_void) -> i32 {
     let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(R_PRESENT.load(SeqCst))(queue, info) };
     #[cfg(feature = "testhooks")]
     test_metering(info);
+    uikeep::real_presented(info);
     r
 }
 /// Off-screen test: the driver meters flips only for a window that is really on the screen. With
