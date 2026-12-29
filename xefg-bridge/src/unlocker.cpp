@@ -1,8 +1,7 @@
 #include "unlocker.h"
+#include "common.h"
 
 #include <atomic>
-#include <cstddef>
-#include <cstdio>
 
 namespace ensx::unlocker {
 namespace {
@@ -38,11 +37,10 @@ State state() { return static_cast<State>(g_state.load()); }
 void start(ID3D12Device* device, void (*log)(const char*)) {
     int offered = Offered;
     if (!g_state.compare_exchange_strong(offered, Refused)) return;  // refused until it says otherwise
-    char line[256];
     const auto get = reinterpret_cast<const Api* (*)(uint32_t)>(GetProcAddress(g_module.load(), "MfgXeMFGProviderGetApi"));
     const Api* api = get ? get(kVersion) : nullptr;
     if (!api || api->size < sizeof(Api)) {
-        if (log) log("unlocker: this MFGUnlocker.dll has no DirectX 12 interface");
+        say(log, "unlocker: this MFGUnlocker.dll has no DirectX 12 interface");
         return;
     }
     const ULONGLONG t = GetTickCount64();
@@ -51,9 +49,8 @@ void start(ID3D12Device* device, void (*log)(const char*)) {
     const uint32_t refused = api->refusal(why, sizeof why);
     const uint32_t most = refused ? 0 : api->maxGeneratedFrames();
     if (rc == kSuccess && most > 1) g_state = InUse;
-    std::snprintf(line, sizeof line, "unlocker: started in %llu ms, rc %d, up to %u generated images%s%s",
-                  static_cast<unsigned long long>(GetTickCount64() - t), rc, most, refused ? ", refused: " : "", refused ? why : "");
-    if (log) log(line);
+    say(log, "unlocker: started in %llu ms, rc %d, up to %u generated images%s%s",
+        static_cast<unsigned long long>(GetTickCount64() - t), rc, most, refused ? ", refused: " : "", refused ? why : "");
 }
 
 }  // namespace ensx::unlocker

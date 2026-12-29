@@ -1,4 +1,5 @@
 #include "xefg.h"
+#include "common.h"
 #include "unlocker.h"
 
 #include <xell/xell_d3d12.h>
@@ -7,8 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdarg>
-#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -23,15 +22,6 @@
 
 namespace ensx {
 namespace {
-
-void say(Xefg::Log log, const char* fmt, ...) {
-    char buf[512];
-    va_list a;
-    va_start(a, fmt);
-    std::vsnprintf(buf, sizeof buf, fmt, a);
-    va_end(a);
-    if (log) log(buf);
-}
 
 // Ordner, in dem diese DLL liegt (dort liegen auch libxess_fg.dll und libxell.dll).
 std::wstring own_dir() {

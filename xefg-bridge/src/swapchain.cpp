@@ -6,7 +6,7 @@
 // window never has one, and its last Vulkan swap-chain stays alive below, to be handed over as
 // oldSwapchain on the way back. Without that the driver can refuse the window for good
 // (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: seen after HDR was switched off while XeSS FG was on).
-#include "ensxefg_bridge.h"
+#include "common.h"
 #include "xefg.h"
 #include "unlocker.h"
 
@@ -19,8 +19,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdarg>
-#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -144,14 +142,7 @@ State& S() {
     return *s;
 }
 
-void logf(const char* fmt, ...) {
-    char buf[512];
-    va_list a;
-    va_start(a, fmt);
-    std::vsnprintf(buf, sizeof buf, fmt, a);
-    va_end(a);
-    if (S().init.log) S().init.log(buf);
-}
+template <class... A> void logf(const char* fmt, A... a) { ensx::say(S().init.log, fmt, a...); }
 
 template <class T> uint64_t key(T h) { return (uint64_t)h; }
 
@@ -160,15 +151,12 @@ Swap* find(VkSwapchainKHR sc) {
     return it == S().swaps.end() ? nullptr : it->second.get();
 }
 
+// How DXGI shows the format and colour space of the game's swap-chain; false: it cannot.
 bool dxgi_format(VkFormat f, VkColorSpaceKHR cs, DXGI_FORMAT& fmt, DXGI_COLOR_SPACE_TYPE& space) {
     space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    switch (f) {
-    case VK_FORMAT_R8G8B8A8_UNORM: fmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
-    case VK_FORMAT_B8G8R8A8_UNORM: fmt = DXGI_FORMAT_B8G8R8A8_UNORM; break;
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: fmt = DXGI_FORMAT_R10G10B10A2_UNORM; break;
-    case VK_FORMAT_R16G16B16A16_SFLOAT: fmt = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
-    default: return false;
-    }
+    fmt = ensx::to_dxgi(f);
+    // these two can be shared, but not shown
+    if (fmt == DXGI_FORMAT_UNKNOWN || fmt == DXGI_FORMAT_R16G16_FLOAT || fmt == DXGI_FORMAT_R32_FLOAT) return false;
     if (cs == VK_COLOR_SPACE_HDR10_ST2084_EXT)
         space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     else if (cs == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
@@ -396,10 +384,7 @@ bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
         if (vr != VK_SUCCESS) { logf("vkCreateImage -> %d", vr); return false; }
         VkMemoryRequirements req{};
         s.vk.vkGetImageMemoryRequirements(dev, t.image, &req);
-        uint32_t type = UINT32_MAX;
-        for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
-            if ((req.memoryTypeBits & (1u << i)) &&
-                (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+        const uint32_t type = ensx::memory_type(mem, req.memoryTypeBits);
         if (type == UINT32_MAX) { logf("kein Grafikspeicher-Typ"); return false; }
         VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, t.image, VK_NULL_HANDLE};
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated, req.size, type};
@@ -859,6 +844,16 @@ void barrier(VkCommandBuffer cmd, VkImage image, uint32_t layers, VkImageLayout 
                                 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
+// The whole of a colour image; `from` is TRANSFER_SRC, `to` TRANSFER_DST.
+void copy_image(VkCommandBuffer cmd, VkImage from, VkImage to, uint32_t width, uint32_t height) {
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = region.srcSubresource;
+    region.extent = {width, height, 1};
+    S().vk.vkCmdCopyImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          1, &region);
+}
+
 // Geteilte Texturen und Puffer passend zu den Texturen des Spiels.
 bool make_data(Slot& t, const EnsxFrame& f) {
     State& s = S();
@@ -881,10 +876,7 @@ bool make_data(Slot& t, const EnsxFrame& f) {
     s.vk.vkGetBufferMemoryRequirements(dev, t.depthBuffer, &req);
     VkPhysicalDeviceMemoryProperties mem{};
     s.vk.vkGetPhysicalDeviceMemoryProperties(s.init.physical, &mem);
-    uint32_t type = UINT32_MAX;
-    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
-        if ((req.memoryTypeBits & (1u << i)) &&
-            (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+    const uint32_t type = ensx::memory_type(mem, req.memoryTypeBits);
     if (type == UINT32_MAX) return false;
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
     if (s.vk.vkAllocateMemory(dev, &alloc, nullptr, &t.depthMemory) != VK_SUCCESS ||
@@ -923,16 +915,9 @@ void record_data(VkCommandBuffer cmd, Slot& t, const EnsxFrame& f, uint32_t fami
     target(t.depth.image);
     target(t.motion.image);
 
-    VkImageCopy whole{};
-    whole.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    whole.dstSubresource = whole.srcSubresource;
-    whole.extent = {f.motionWidth, f.motionHeight, 1};
-    s.vk.vkCmdCopyImage(cmd, f.motion, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.motion.image,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole);
-    whole.extent = {f.depthWidth, f.depthHeight, 1};
+    copy_image(cmd, f.motion, t.motion.image, f.motionWidth, f.motionHeight);
     if (direct) {
-        s.vk.vkCmdCopyImage(cmd, f.depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.depth.image,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole);
+        copy_image(cmd, f.depth, t.depth.image, f.depthWidth, f.depthHeight);
     } else {
         VkBufferImageCopy region{};
         region.imageSubresource = {depthAspect, 0, 0, 1};
@@ -955,12 +940,7 @@ void record_data(VkCommandBuffer cmd, Slot& t, const EnsxFrame& f, uint32_t fami
     if (f.hudless) {
         game(f.hudless, VK_IMAGE_ASPECT_COLOR_BIT, f.hudlessLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         target(t.hud.image);
-        VkImageCopy h{};
-        h.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        h.dstSubresource = h.srcSubresource;
-        h.extent = {t.hudW, t.hudH, 1};
-        s.vk.vkCmdCopyImage(cmd, f.hudless, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.hud.image,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &h);
+        copy_image(cmd, f.hudless, t.hud.image, t.hudW, t.hudH);
         release(t.hud.image);
         game(f.hudless, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.hudlessLayout);
     }
@@ -1051,12 +1031,7 @@ bool record_copy(Swap& sw, Slot& t, uint32_t family, const EnsxFrame* data) {
             VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     barrier(t.cmd, t.shared.image, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkImageCopy region{};
-    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.dstSubresource = region.srcSubresource;
-    region.extent = {sw.width, sw.height, 1};
-    s.vk.vkCmdCopyImage(t.cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.shared.image,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    copy_image(t.cmd, t.image, t.shared.image, sw.width, sw.height);
     barrier(t.cmd, t.shared.image, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, family, VK_QUEUE_FAMILY_EXTERNAL);
     barrier(t.cmd, t.image, sw.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,

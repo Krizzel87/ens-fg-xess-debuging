@@ -1,5 +1,5 @@
 // Vulkan <-> D3D12: D3D12 legt Ressourcen und Fences an, Vulkan importiert sie.
-#include "ensxefg_bridge.h"
+#include "common.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -30,17 +30,6 @@ int fail(const char* what, long code) {
     X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkGetMemoryWin32HandlePropertiesKHR) X(vkImportSemaphoreWin32HandleKHR)
 
-DXGI_FORMAT to_dxgi(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R8G8B8A8_UNORM:           return DXGI_FORMAT_R8G8B8A8_UNORM;      // 37
-    case VK_FORMAT_B8G8R8A8_UNORM:           return DXGI_FORMAT_B8G8R8A8_UNORM;      // 44
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return DXGI_FORMAT_R10G10B10A2_UNORM;   // 64
-    case VK_FORMAT_R16G16B16A16_SFLOAT:      return DXGI_FORMAT_R16G16B16A16_FLOAT;  // 97
-    case VK_FORMAT_R16G16_SFLOAT:            return DXGI_FORMAT_R16G16_FLOAT;
-    case VK_FORMAT_R32_SFLOAT:               return DXGI_FORMAT_R32_FLOAT;
-    default:                                 return DXGI_FORMAT_UNKNOWN;
-    }
-}
 } // namespace
 
 struct EnsxBridge {
@@ -123,7 +112,7 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
                       EnsxImage* out) {
     if (!b || !out || !width || !height) return fail("Parameter fehlt", 0);
     *out = EnsxImage{};
-    const DXGI_FORMAT dxgi = to_dxgi(format);
+    const DXGI_FORMAT dxgi = ensx::to_dxgi(format);
     if (dxgi == DXGI_FORMAT_UNKNOWN) return fail("VkFormat nicht unterstuetzt", format);
 
     constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
@@ -191,16 +180,7 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
     b->vkGetImageMemoryRequirements(b->device, out->image, &req);
     VkPhysicalDeviceMemoryProperties mem{};
     b->vkGetPhysicalDeviceMemoryProperties(b->physical, &mem);
-    const uint32_t allowed = req.memoryTypeBits & hp.memoryTypeBits;
-    uint32_t type = UINT32_MAX;
-    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
-        if (allowed & (1u << i)) {
-            if (type == UINT32_MAX) type = i;
-            if (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-                type = i;
-                break;
-            }
-        }
+    const uint32_t type = ensx::memory_type(mem, req.memoryTypeBits & hp.memoryTypeBits);
     if (type == UINT32_MAX) return abort("kein passender Speichertyp", 0);
 
     VkMemoryDedicatedAllocateInfo dedicated{

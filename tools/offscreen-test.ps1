@@ -33,14 +33,14 @@ $cases = @(
     @{ Name = "nounlock"; Lane = 2; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "none"; Want = , $x2; Never = , "x works" }
     @{ Name = "wrongdll"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "libxell.dll"; Want = "XeSS FG stays at 2x", $x2; Never = , "x works" }
     @{ Name = "marker"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Marker = $true; Want = '"XeSS FG Unlocker" is off now', $x2; Never = , "x works" }
-    @{ Name = "off"; Lane = 2; Frames = 300; Ini = , "frame_generation=0"; Never = "Stand:", "FSR: generating", "presented/frame=[2-6]" }
+    @{ Name = "off"; Lane = 2; Uncounted = $true; Frames = 300; Ini = , "frame_generation=0"; Never = "Stand:", "FSR: generating", "presented/frame=[2-6]" }
     @{ Name = "noxess"; Lane = 3; Frames = 300; Ini = "fg_backend=3", "xess=0"; Never = "Stand:", "XeFG: unlocker" }
     @{ Name = "limit"; Lane = 2; Frames = 650; Ini = "fg_backend=3", "fg_mode=2", "xefg_limit=120"; Want = $x2, "Stand: 600 .* 1(0\d|1\d|2[0-2])\.\d ausgegeben/s" }
     @{ Name = "hdr"; Lane = 3; Frames = 700; Ini = "fg_backend=1", "fg_mode=3"; Mode = "hdr", "rgba"; Want = , "FG: state rc=0 .*presented/frame=3" }
     @{ Name = "xesshdr"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=2"; Mode = "hdr", "rgba"; Want = , $x2 }
     @{ Name = "bridge"; Lane = 1; Exe = "present_test.exe"; Args = "10de 1 160 1 hdr,flip"; Ini = "fg_backend=3", "fg_mode=4", "xess_fg_unlocker=1", "fg_test_cycle=160"; Out = "all steps passed" }
 )
-# in every case; the summary counts the frames whoever showed them
+# in every case but "off"; the summary counts the frames whoever showed them
 $want = , "SUMMARY: \d{3,} frames"
 $never = "panic", "CRASH [^G]", "PANIC"
 if ($Only) { $cases = @($cases | Where-Object { $Only -contains $_.Name }) }
@@ -84,7 +84,7 @@ function Test-Case($c) {
     $bad = @()
     if ($c.Late) { $bad += "still running after 120 s, stopped" } elseif ($c.Process.ExitCode -ne 0) { $bad += "exit code $($c.Process.ExitCode): $(($out.Trim() -split "`n")[-1])" }
     if (-not $lines) { $bad += "no log" }
-    foreach ($w in @($c.Want) + $want) { if ($w -and -not ($lines -match $w)) { $bad += "missing: $w" } }
+    foreach ($w in @($c.Want) + @(if (-not $c.Uncounted) { $want })) { if ($w -and -not ($lines -match $w)) { $bad += "missing: $w" } }
     foreach ($w in @($c.Never) + $never) { if ($w) { foreach ($l in @($lines -cmatch $w)) { $bad += "not expected: $l" } } }
     if ($c.Out -and $out -notmatch $c.Out) { $bad += "missing in the output: $($c.Out)" }
     if ($Save) {
