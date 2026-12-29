@@ -92,7 +92,7 @@ struct ScCreate {
     dev: usize,
     swapchain: *mut u64,
     alloc: usize,
-    ci: [u64; 13], // VkSwapchainCreateInfoKHR (0x68 bytes)
+    ci: SwapchainInfo,
     game: QueueInfo,
     async_compute: QueueInfo,
     present: QueueInfo,
@@ -290,22 +290,20 @@ fn set_scaling_from_chain(first: u64) {
 
 unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
-    // VkSwapchainCreateInfoKHR is 0x68 bytes: sType @0, pNext @8, oldSwapchain @0x60
-    let mut copy = [0u64; 13];
+    let mut copy: SwapchainInfo;
     let mut used = ci;
     // lives until the real call returns (the copy may point to it)
     let mut scaling = SCALING.lock().ok().and_then(|mut g| g.take());
     if HAND_OVER.load(SeqCst) != 0 || scaling.is_some() {
-        // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
-        if safe_read(ci as usize, bytes) && copy[0] as u32 == 1000001000 {
-            if copy[12] == 0 && HAND_OVER.load(SeqCst) != 0 {
-                copy[12] = HAND_OVER.swap(0, SeqCst);
+        if let Some(info) = SwapchainInfo::read(ci) {
+            copy = info;
+            if copy.old == 0 && HAND_OVER.load(SeqCst) != 0 {
+                copy.old = HAND_OVER.swap(0, SeqCst);
             }
             if let Some(s) = scaling.as_mut() {
-                if !super::realsc::pnext_types(copy[1]).contains(&ST_PRESENT_SCALING) {
-                    s[1] = copy[1];
-                    copy[1] = s.as_ptr() as u64;
+                if !super::realsc::pnext_types(copy.next).contains(&ST_PRESENT_SCALING) {
+                    s[1] = copy.next;
+                    copy.next = s.as_ptr() as u64;
                     log(&format!(
                         "FSR: the game's present scaling (behaviour {:#x}, gravity {:#x}/{:#x}) added to FidelityFX's real swap-chain",
                         s[2] & 0xffff_ffff,
@@ -314,11 +312,11 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
                     ));
                 }
             }
-            used = copy.as_ptr() as *const c_void;
+            used = copy.as_ptr();
         }
     }
     // an oldSwapchain with present scaling: the new one keeps it (realsc::keep_old_scaling)
-    let mut copy2 = [0u64; 13];
+    let mut copy2 = SwapchainInfo::default();
     let mut st = [0u64; 4];
     let used = super::realsc::keep_old_scaling(used, &mut copy2, &mut st);
     // SAFETY: the real System32 function (stored before this wrapper was installed); `used` is
@@ -884,7 +882,7 @@ pub(super) fn surface_format(vkfmt: u32) -> u32 {
 
 /// Creates the FidelityFX swap-chain + frame generation context. `ci` = the game's create info
 /// (oldSwapchain already 0). None = could not (FSR is then switched off; caller falls back).
-pub fn create_chain(dev: usize, ci: &[u64; 13]) -> Option<u64> {
+pub fn create_chain(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     let r = catch_unwind(|| create_chain_inner(dev, ci));
     match r {
         Ok(Some(h)) => Some(h),
@@ -899,7 +897,7 @@ pub fn create_chain(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     }
 }
 
-fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
+fn create_chain_inner(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     let f = ffx()?;
     let s = sys()?;
     let gq = GAME_QUEUE.load(SeqCst);
@@ -911,13 +909,10 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     // VkSwapchainPresentScalingCreateInfoEXT. The whole chain is left out; present() drops the
     // present-time pNext as well. Logged below as "game pNext".
     // Exception: the present-scaling struct goes to the driver's real create (x_create_sc).
-    let game_chain = ci[1];
+    let game_chain = ci.next;
     let mut ci = *ci;
-    ci[1] = 0;
-    // SAFETY: ci is 0x68 bytes of plain data.
-    let cib = unsafe { std::slice::from_raw_parts(ci.as_ptr() as *const u8, 0x68) };
-    let u = |o: usize| u32_at(&cib, o);
-    let (fmt, cs, w, h) = (u(0x24), u(0x28), u(0x2c), u(0x30));
+    ci.next = 0;
+    let (fmt, cs, w, h) = (ci.format, ci.colour_space, ci.w, ci.h);
     let bb = surface_format(fmt);
     if bb == 0 || w == 0 || h == 0 {
         log(&format!("FSR: swap-chain format {fmt} / size {w}x{h} not supported"));
@@ -951,7 +946,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     }
     log(&format!(
         "FSR: creating the FidelityFX swap-chain: flags {:#x}, minImageCount {}, usage {:#x}, sharing {}, present mode {}, game pNext [{}] (left out), present queue {:#x} (family {}), acquire queue {:#x} (family {})",
-        u(0x10), u(0x20), u(0x38), u(0x3c), u(0x58), chain.join(","),
+        ci.flags, ci.min_images, ci.usage, ci.sharing, ci.present_mode, chain.join(","),
         desc.present.queue, desc.present.family, desc.acquire.queue, desc.acquire.family
     ));
     if let Ok(mut g) = REC_LINES.lock() {

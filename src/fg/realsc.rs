@@ -32,7 +32,6 @@ struct Real {
     scaling: Option<[u32; 3]>,
 }
 
-const ST_SWAPCHAIN_CI: u32 = 1_000_001_000;
 const ST_PRESENT_SCALING: u32 = 1_000_275_004;
 
 /// The present scaling struct in a pNext chain (bounded walk, every read checked).
@@ -63,15 +62,11 @@ fn scaling_in_chain(first: u64) -> Option<[u32; 3]> {
 /// So a create that names an oldSwapchain with present scaling and has none itself gets the old
 /// one's scaling: at the screen's own size it changes nothing on screen. `buf` / `st` hold the
 /// changed create info and the added struct; returns the create info to pass down.
-pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4]) -> *const c_void {
+pub fn keep_old_scaling(ci: *const c_void, buf: &mut SwapchainInfo, st: &mut [u64; 4]) -> *const c_void {
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: buf is 0x68 bytes; safe_read validates the source range.
-        let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, 0x68) };
-        if ci.is_null() || !safe_read(ci as usize, b) || u32_at(&b, 0) != ST_SWAPCHAIN_CI {
-            return ci;
-        }
-        let old = buf[12]; // oldSwapchain @0x60
-        if old == 0 || scaling_in_chain(buf[1]).is_some() {
+        let Some(info) = SwapchainInfo::read(ci) else { return ci };
+        let old = info.old;
+        if old == 0 || scaling_in_chain(info.next).is_some() {
             return ci;
         }
         let Some(s) = LIVE.lock().ok().and_then(|g| g.iter().find(|r| r.handle == old).and_then(|r| r.scaling)) else {
@@ -79,15 +74,16 @@ pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4
         };
         // VkSwapchainPresentScalingCreateInfoEXT: sType, pNext, scalingBehavior, presentGravityX, presentGravityY
         st[0] = ST_PRESENT_SCALING as u64;
-        st[1] = buf[1];
+        st[1] = info.next;
         st[2] = s[0] as u64 | ((s[1] as u64) << 32);
         st[3] = s[2] as u64;
-        buf[1] = st.as_ptr() as u64;
+        *buf = info;
+        buf.next = st.as_ptr() as u64;
         log(&format!(
             "FG: new swap-chain replaces {old:#x}, which had present scaling (behaviour {:#x}, gravity {:#x}/{:#x}): kept for the new one (the driver refuses the change)",
             s[0], s[1], s[2]
         ));
-        buf.as_ptr() as *const c_void
+        buf.as_ptr()
     }))
     .unwrap_or(ci)
 }
@@ -145,18 +141,9 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
         if handle == 0 {
             return;
         }
-        // VkSwapchainCreateInfoKHR: surface @0x18, oldSwapchain @0x60
-        let mut b = [0u8; 0x68];
-        let (surface, old, scaling) = if safe_read(ci as usize, &mut b) {
-            (
-                u64_at(&b, 0x18),
-                u64_at(&b, 0x60),
-                scaling_in_chain(u64_at(&b, 8)),
-            )
-        } else {
-            (0, 0, None)
-        };
-        uikeep::real_created(handle, &b);
+        let info = SwapchainInfo::read(ci).unwrap_or_default();
+        let (surface, old, scaling) = (info.surface, info.old, scaling_in_chain(info.next));
+        uikeep::real_created(handle, &info);
         let live = match LIVE.lock() {
             Ok(mut g) => {
                 g.retain(|r| r.handle != handle);
@@ -228,17 +215,14 @@ fn note_failed(ci: *const c_void, r: i32, via: &'static str) {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let mut b = [0u8; 0x68];
-        if ci.is_null() || !safe_read(ci as usize, &mut b) {
+        let Some(i) = SwapchainInfo::read(ci) else {
             log(&format!("FG: real vkCreateSwapchainKHR through {via} FAILED ({r}), failure {n} in a row"));
             return;
-        }
-        let u32_at = |o: usize| u32_at(&b, o);
-        let u64_at = |o: usize| u64_at(&b, o);
-        let chain = pnext_types(u64_at(8));
+        };
+        let chain = pnext_types(i.next);
         log(&format!(
             "FG: real vkCreateSwapchainKHR through {via} FAILED ({r} = {}), failure {n} in a row: flags {:#x}, surface {:#x}, images {}, format {}, colour space {}, {}x{}, usage {:#x}, present mode {}, oldSwapchain {:#x}, pNext sTypes {chain:?}",
-            vk_result_name(r), u32_at(0x10), u64_at(0x18), u32_at(0x20), u32_at(0x24), u32_at(0x28), u32_at(0x2c), u32_at(0x30), u32_at(0x38), u32_at(0x58), u64_at(0x60)
+            vk_result_name(r), i.flags, i.surface, i.min_images, i.format, i.colour_space, i.w, i.h, i.usage, i.present_mode, i.old
         ));
     }));
 }
@@ -338,7 +322,7 @@ macro_rules! pair {
         static $rc: AtomicUsize = AtomicUsize::new(0);
         static $rd: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "system" fn $c(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
-            let mut buf = [0u64; 13];
+            let mut buf = SwapchainInfo::default();
             let mut st = [0u64; 4];
             let ci = if on_game_surface(ci) { keep_old_scaling(ci, &mut buf, &mut st) } else { ci };
             // SAFETY: the real function this lookup path returned (non-zero: the wrapper is only

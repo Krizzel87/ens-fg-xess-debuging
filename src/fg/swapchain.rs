@@ -2,6 +2,46 @@
 //! selected frame generation needs, and handed over from one to the other without a restart.
 use super::*;
 
+/// VkSwapchainCreateInfoKHR
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SwapchainInfo {
+    ty: u32,
+    pub next: u64,
+    pub flags: u32,
+    pub surface: u64,
+    pub min_images: u32,
+    pub format: u32,
+    pub colour_space: u32,
+    pub w: u32,
+    pub h: u32,
+    pub layers: u32,
+    pub usage: u32,
+    pub sharing: u32,
+    families: u32,
+    family_list: u64,
+    transform: u32,
+    alpha: u32,
+    pub present_mode: u32,
+    clipped: u32,
+    pub old: u64,
+}
+const _: () = assert!(size_of::<SwapchainInfo>() == 0x68 && std::mem::offset_of!(SwapchainInfo, surface) == 0x18 && std::mem::offset_of!(SwapchainInfo, usage) == 0x38 && std::mem::offset_of!(SwapchainInfo, present_mode) == 0x58);
+impl SwapchainInfo {
+    /// A copy of the caller's struct; None if it cannot be read or is something else.
+    pub fn read(ci: *const c_void) -> Option<SwapchainInfo> {
+        let mut info = SwapchainInfo::default();
+        // SAFETY: plain integers without a forbidden value; safe_read checks the source.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(&mut info as *mut SwapchainInfo as *mut u8, size_of::<SwapchainInfo>()) };
+        (safe_read(ci as usize, bytes) && info.ty == 1000001000).then_some(info)
+    }
+    pub fn as_ptr(&self) -> *const c_void {
+        self as *const SwapchainInfo as *const c_void
+    }
+}
+/// VK_IMAGE_USAGE_TRANSFER_DST_BIT
+const USAGE_TRANSFER_DST: u32 = 0x2;
+
 /// The game's current swap-chain, whoever makes it (Streamline, FidelityFX or the XeSS FG bridge).
 pub(super) struct SwapChain {
     /// VkFormat; 0 = the game has had none yet
@@ -467,60 +507,50 @@ pub(super) unsafe extern "system" fn w_set_hdr(dev: usize, n: u32, scs: *const u
 }
 
 pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    let game_info = SwapchainInfo::read(ci);
+    let known = game_info.is_some();
+    // what is passed on: the game's description, with our changes once there are any
+    let mut info = game_info.unwrap_or_default();
+    let mut changed = false;
     // the game's window surface: the real swap-chain book-keeping only looks at swap-chains on it
-    // (VkSwapchainCreateInfoKHR.surface @0x18)
-    let _ = catch_unwind(|| realsc::note_game_surface(safe_read_u64(ci as usize + 0x18).unwrap_or(0)));
+    let _ = catch_unwind(|| realsc::note_game_surface(info.surface));
     // DLSS-G guide: frame generation must be off while the swap-chain is re-created
     let _ = catch_unwind(|| {
         with_frame(|fr, _| off_for_new_swapchain(fr))
     });
     let _ = catch_unwind(diag::new_swapchain);
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
-    // SAFETY: Streamline's vkCreateSwapchainKHR, original arguments.
-    let _ = catch_unwind(|| {
-        // VkSwapchainCreateInfoKHR: sType 1000001000 @0, imageFormat @0x24, imageColorSpace @0x28
-        let mut b = [0u8; 0x2c];
-        if safe_read(ci as usize, &mut b) && u32_at(&b, 0) == 1000001000 {
-            SWAP.set_format(u32_at(&b, 0x24), u32_at(&b, 0x28));
-            let mut e = [0u8; 8];
-            if safe_read(ci as usize + 0x2c, &mut e) {
-                SWAP.set_size(u32_at(&e, 0), u32_at(&e, 4));
-            }
-        }
-    });
+    if known {
+        let _ = catch_unwind(|| {
+            SWAP.set_format(info.format, info.colour_space);
+            SWAP.set_size(info.w, info.h);
+        });
+    }
     // Vulkan DLSS-FG has no VSync: while frame generation is selected the swap-chain always
-    // presents IMMEDIATE (the menu also shows VSync locked Off). VkSwapchainCreateInfoKHR is
-    // 0x68 bytes, presentMode @0x58.
-    // The FPS overlay's SDR path copies into swap-chain images: ask for TRANSFER_DST too
-    // (imageUsage @0x38). If the driver refuses the changed swap-chain, the game's own create
-    // info is used unchanged.
-    let mut copy = [0u64; 13];
-    let mut ci_used = ci;
+    // presents IMMEDIATE (the menu also shows VSync locked Off).
+    // The FPS overlay's SDR path copies into swap-chain images: ask for TRANSFER_DST too.
+    // If the driver refuses the changed swap-chain, it is made with the game's usage flags.
     let mut added_dst = false;
     // the swap-chain the game replaces (it destroys it right after this create)
     let mut named_old = 0u64;
-    // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
-    if safe_read(ci as usize, bytes) && u32_at(&bytes, 0) == 1000001000 {
-        let usage = u32_at(&bytes, 0x38);
-        if usage & 0x2 == 0 {
-            bytes[0x38..0x3c].copy_from_slice(&(usage | 0x2).to_le_bytes());
+    if known {
+        if info.usage & USAGE_TRANSFER_DST == 0 {
+            info.usage |= USAGE_TRANSFER_DST;
             added_dst = true;
-            ci_used = copy.as_ptr() as *const c_void;
+            changed = true;
         }
         // an oldSwapchain we already destroyed for the game must not reach Streamline / the driver
-        let old = u64_at(&bytes, 0x60);
-        named_old = old;
-        if is_dead(old) {
-            bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
-            ci_used = copy.as_ptr() as *const c_void;
-            log(&format!("FG: the game names {old:#x} as oldSwapchain, which was already destroyed -> left out"));
+        named_old = info.old;
+        if is_dead(named_old) {
+            info.old = 0;
+            changed = true;
+            log(&format!("FG: the game names {named_old:#x} as oldSwapchain, which was already destroyed -> left out"));
         }
         if catch_unwind(fg_selected).unwrap_or(false) {
-            let pm = u32_at(&bytes, 0x58);
+            let pm = info.present_mode;
             if pm != 0 {
-                bytes[0x58..0x5c].copy_from_slice(&0u32.to_le_bytes());
-                ci_used = copy.as_ptr() as *const c_void;
+                info.present_mode = 0;
+                changed = true;
                 log(&format!("FG: swap-chain present mode {pm} -> IMMEDIATE (frame generation on, no VSync with Vulkan FG)"));
             }
         }
@@ -535,8 +565,8 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
     // create fails: frozen picture). It is handed over as oldSwapchain of FidelityFX's real
     // swap-chain and destroyed right after. Everything else is destroyed first (GPU idle). The
     // game's own later destroy of an old one does nothing (DEAD).
-    if u32_at(&bytes, 0) == 1000001000 {
-        let old = u64_at(&bytes, 0x60);
+    if known {
+        let old = info.old;
         let want_ffx = catch_unwind(|| wanted_output() == Output::FidelityFX).unwrap_or(false);
         let old_ffx = fsr::owns(old);
         if want_ffx || old_ffx {
@@ -544,7 +574,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             log_swapchain_state(&format!(
                 "backend switch towards {}: before; game's create names oldSwapchain {old:#x}, pNext sTypes {:?}",
                 if want_ffx { "FidelityFX" } else { "Streamline" },
-                realsc::pnext_types(u64_at(&bytes, 8))
+                realsc::pnext_types(info.next)
             ));
             // FidelityFX's own threads still submit and present until it is torn down: stop them
             // before waiting for the device (vkDeviceWaitIdle needs every queue left alone)
@@ -576,8 +606,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             }
             // handed over only towards FidelityFX, and only if it is a real swap-chain of this
             // surface; otherwise destroyed now
-            let surface = u64_at(&bytes, 0x18);
-            if holder.as_ref().is_some_and(|h| !want_ffx || !realsc::is_live(h.sc, surface)) {
+            if holder.as_ref().is_some_and(|h| !want_ffx || !realsc::is_live(h.sc, info.surface)) {
                 if let Some(h) = holder.take() {
                     destroy_now(&h, "backend switch: the window must be free");
                 }
@@ -596,15 +625,11 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             // and any real swap-chain below them that nobody destroyed (fg/realsc.rs)
             let n = catch_unwind(|| realsc::destroy_orphans(&keep, "backend switch")).unwrap_or(0);
             log(&format!("FG: backend switch: {n} orphaned real swap-chain(s) destroyed, to be handed over: {keep:x?}, recorded: {:x?}", realsc::live_list()));
-            bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
-            ci_used = copy.as_ptr() as *const c_void;
+            info.old = 0;
+            changed = true;
             if want_ffx {
-                let mut c13 = [0u64; 13];
-                for (k, w) in c13.iter_mut().enumerate() {
-                    *w = u64_at(&bytes, k * 8);
-                }
                 fsr::hand_over(keep.first().copied().unwrap_or(0));
-                let made = fsr::create_chain(dev, &c13);
+                let made = fsr::create_chain(dev, &info);
                 // a swap-chain passed as oldSwapchain is retired even if that create failed: it
                 // can then not be handed over a second time
                 let used = fsr::hand_over_used();
@@ -636,7 +661,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
                         unsafe { out.write_unaligned(h) };
                     }
                     // FidelityFX keeps our TRANSFER_DST in the image usage (FPS overlay)
-                    SWAP.has_dst.store(added_dst || (u32_at(&bytes, 0x38) & 2) != 0, SeqCst);
+                    SWAP.has_dst.store(info.usage & USAGE_TRANSFER_DST != 0, SeqCst);
                     log(&format!("FG: vkCreateSwapchainKHR -> FidelityFX swap-chain {h:#x}"));
                     return 0;
                 }
@@ -652,11 +677,9 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         real_old = take_real_old(dev);
     }
     if let Some((d, sc)) = real_old {
-        let full = u32_at(&bytes, 0) == 1000001000;
-        let old = u64_at(&bytes, 0x60);
-        if full && old == 0 {
-            bytes[0x60..0x68].copy_from_slice(&sc.to_le_bytes());
-            ci_used = copy.as_ptr() as *const c_void;
+        if known && info.old == 0 {
+            info.old = sc;
+            changed = true;
             log(&format!("FG: new Streamline swap-chain takes the window over from the old FidelityFX real swap-chain {sc:#x} (passed as oldSwapchain)"));
         } else {
             real_old = None;
@@ -667,13 +690,10 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
     // "deferred destroy"), then destroyed
     let mut retire: Option<Deferred> = None;
     if let Some(d) = take_deferred() {
-        let full = u32_at(&bytes, 0) == 1000001000;
-        let old = u64_at(&bytes, 0x60);
-        let surface = u64_at(&bytes, 0x18);
         // oldSwapchain must belong to the same window (a new surface: the old one goes first)
-        if full && old == 0 && d.dev == dev && !realsc::on_other_surface(d.sc, surface) {
-            bytes[0x60..0x68].copy_from_slice(&d.sc.to_le_bytes());
-            ci_used = copy.as_ptr() as *const c_void;
+        if known && info.old == 0 && d.dev == dev && !realsc::on_other_surface(d.sc, info.surface) {
+            info.old = d.sc;
+            changed = true;
             log(&format!("FG: new swap-chain replaces {:#x} (passed as oldSwapchain)", d.sc));
             retire = Some(d);
         } else {
@@ -681,7 +701,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         }
     }
     // the swap-chain this create replaces (the game's or ours): never "discarded" below
-    let first_old = u64_at(&bytes, 0x60);
+    let first_old = info.old;
     // Streamline may leave the output untouched when it fails: a stale value there (often the
     // game's current swap-chain) must never be taken for a new one
     let clear_out = || {
@@ -691,29 +711,29 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         }
     };
     clear_out();
-    // SAFETY: Streamline's vkCreateSwapchainKHR; ci_used is the game's struct or our full copy.
+    // SAFETY: Streamline's vkCreateSwapchainKHR, with the game's struct or our full copy of it.
+    let create = |info: &SwapchainInfo, changed: bool| unsafe { f(dev, if changed { info.as_ptr() } else { ci }, alloc, out) };
     let mut before = realsc::create_counts();
-    let mut r = unsafe { f(dev, ci_used, alloc, out) };
+    let mut r = create(&info, changed);
     if let Some((d, sc)) = real_old.take() {
         // retired (or the create failed): destroyed either way, later attempts go without it
         fsr::destroy_real(d, sc, if r == 0 { "retired by the new Streamline swap-chain" } else { "the new Streamline swap-chain failed" });
-        bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
+        info.old = 0;
     }
     if let Some(d) = retire.take() {
         // retired (or the create failed): destroy it either way, later attempts go without it
         destroy_now(&d, if r == 0 { "retired by the new swap-chain" } else { "the new swap-chain failed" });
-        bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
+        info.old = 0;
     }
     let mut has_dst = r == 0;
     if r != 0 && added_dst {
         log(&format!("FG: vkCreateSwapchainKHR with TRANSFER_DST -> {r}; retrying with the game's usage flags"));
-        let u = u32_at(&bytes, 0x38) & !0x2;
-        bytes[0x38..0x3c].copy_from_slice(&u.to_le_bytes());
+        info.usage &= !USAGE_TRANSFER_DST;
         // the failed create retired its oldSwapchain: it must not be named a second time
-        bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
+        info.old = 0;
         clear_out();
         before = realsc::create_counts();
-        r = unsafe { f(dev, ci_used, alloc, out) };
+        r = create(&info, changed);
         has_dst = false;
     }
     // Streamline builds its buffers from the real swap-chain's images and crashes on a real
@@ -761,9 +781,9 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             let _ = catch_unwind(|| realsc::destroy_orphans(&[], "the new swap-chain was unusable"));
             // the game's oldSwapchain is retired by the failed create (and may just have been
             // destroyed above): the retries go without it
-            if u32_at(&bytes, 0) == 1000001000 {
-                bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
-                ci_used = copy.as_ptr() as *const c_void;
+            if known {
+                info.old = 0;
+                changed = true;
             }
             if attempt > 3 {
                 // SAFETY: the game's output pointer.
@@ -778,8 +798,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
             std::thread::sleep(std::time::Duration::from_millis(100 * attempt as u64));
             clear_out();
             before = realsc::create_counts();
-            // SAFETY: as above.
-            r = unsafe { f(dev, ci_used, alloc, out) };
+            r = create(&info, changed);
             if r != 0 {
                 break;
             }
@@ -788,7 +807,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
     if r == 0 && !out.is_null() {
         // SAFETY: the output pointer Streamline just wrote.
         let h = unsafe { out.read_unaligned() };
-        let old = u64_at(&bytes, 0x60);
+        let old = info.old;
         dead_reused(h, named_old);
         reflex::new_swapchain();
         if let Ok(mut g) = LIVE_SC.lock() {

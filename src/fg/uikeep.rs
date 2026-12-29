@@ -180,13 +180,11 @@ struct RealSc {
     images: Vec<(u64, u64)>,
 }
 static REAL: Mutex<Vec<RealSc>> = Mutex::new(Vec::new());
-/// `ci` = the 0x68 bytes of its VkSwapchainCreateInfoKHR
-pub fn real_created(sc: u64, ci: &[u8; 0x68]) {
-    let u = |o: usize| u32_at(&ci, o);
+pub fn real_created(sc: u64, ci: &SwapchainInfo) {
     if let Ok(mut g) = REAL.lock() {
         g.retain(|r| r.sc != sc);
         if g.len() < 8 {
-            g.push(RealSc { sc, fmt: u(0x24), w: u(0x2c), h: u(0x30), usage: u(0x38), images: Vec::new() });
+            g.push(RealSc { sc, fmt: ci.format, w: ci.w, h: ci.h, usage: ci.usage, images: Vec::new() });
         }
     }
 }
