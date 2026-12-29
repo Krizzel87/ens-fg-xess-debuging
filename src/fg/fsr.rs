@@ -521,6 +521,35 @@ pub fn native_image_count(dev: usize, sc: u64) -> Option<(i32, u32)> {
     Some((r, n))
 }
 
+static R_CREATE_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// CreateEventW for AMD's library: the same event without its name.
+unsafe extern "system" fn x_create_event(sa: *const c_void, manual: i32, initial: i32, _name: *const u16) -> *mut c_void {
+    type F = unsafe extern "system" fn(*const c_void, i32, i32, *const u16) -> *mut c_void;
+    // SAFETY: the function the import slot held (set before the slot was changed), same arguments
+    // but for the name, which may be NULL.
+    unsafe { std::mem::transmute::<usize, F>(R_CREATE_EVENT.load(SeqCst))(sa, manual, initial, std::ptr::null()) }
+}
+/// AMD's frame generation library gives the events between its threads fixed names
+/// ("PresentEvent", "InterpolationEvent", "PacerEvent"). Named events are shared by all programs
+/// of the user: two programs with FSR frame generation (or two swap-chains in one) take each
+/// other's signals, and both stand still. It keeps the handles and never opens an event by name,
+/// so it does not need the names. Returns the number of import slots changed.
+fn private_events(lib: usize) -> usize {
+    let mut n = 0;
+    for at in crate::coexist::import_slots(lib, b"CreateEventW") {
+        // SAFETY: an import slot of the loaded library (import_slots), 8 bytes, aligned.
+        let real = unsafe { *(at as *const usize) };
+        if real == 0 || R_CREATE_EVENT.load(SeqCst) != 0 {
+            continue;
+        }
+        R_CREATE_EVENT.store(real, SeqCst);
+        if crate::coexist::swap_slot(at, x_create_event as *const () as usize).is_some() {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn ffx() -> Option<&'static Ffx> {
     FFX.get_or_init(|| {
         let dir = &dirs().1;
@@ -534,6 +563,10 @@ fn ffx() -> Option<&'static Ffx> {
         // asks for it by name (it would not search our folder by itself)
         // SAFETY: absolute, NUL-terminated paths; signed AMD DLLs from our own folder.
         let m_fg = unsafe { LoadLibraryW(wide(&fg).as_ptr()) };
+        if !m_fg.is_null() && private_events(m_fg as usize) == 0 {
+            log("FSR: AMD's library keeps its shared event names (import not found): another program with FSR frame generation can make the game stand still");
+        }
+        // SAFETY: as above.
         let m = if m_fg.is_null() { std::ptr::null_mut() } else { unsafe { LoadLibraryW(wide(&ld).as_ptr()) } };
         let p = |n: &str| proc(m, n);
         let (c, d, cf, q, ds) = (p("ffxCreateContext"), p("ffxDestroyContext"), p("ffxConfigure"), p("ffxQuery"), p("ffxDispatch"));
@@ -1539,6 +1572,32 @@ pub fn selftest() -> bool {
     // with the AMD DLLs in the folder: they must load and export the whole API
     let present = FILES.iter().all(|f| dirs().1.join(f).exists());
     let loads = !present || ffx().is_some();
-    log(&format!("SELFTEST fsr: ids/formats={ok} dlls present={present} load+exports={loads}"));
-    ok && loads
+    let events = !present || private_events_work();
+    log(&format!("SELFTEST fsr: ids/formats={ok} dlls present={present} load+exports={loads} private events={events}"));
+    ok && loads && events
+}
+/// Two events made with the same name through the library's import slot must be two events.
+fn private_events_work() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn SetEvent(h: *mut c_void) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+        fn CloseHandle(h: usize) -> i32;
+    }
+    type F = unsafe extern "system" fn(*const c_void, i32, i32, *const u16) -> *mut c_void;
+    // SAFETY: plain module lookup of the library loaded by ffx().
+    let lib = unsafe { GetModuleHandleW(wide(std::path::Path::new(DLL_FG)).as_ptr()) } as usize;
+    let slots = crate::coexist::import_slots(lib, b"CreateEventW");
+    let [at] = slots[..] else { return false };
+    let name = wide(std::path::Path::new("EnsFgSelftestEvent"));
+    // SAFETY: the slot holds a CreateEventW; both handles are ours and closed here.
+    unsafe {
+        let create = std::mem::transmute::<usize, F>(*(at as *const usize));
+        let (a, b) = (create(std::ptr::null(), 0, 0, name.as_ptr()), create(std::ptr::null(), 0, 0, name.as_ptr()));
+        let ok = !a.is_null() && !b.is_null() && SetEvent(a) != 0 && WaitForSingleObject(b, 0) == 0x102 && WaitForSingleObject(a, 0) == 0;
+        CloseHandle(a as usize);
+        CloseHandle(b as usize);
+        ok
+    }
 }

@@ -250,6 +250,7 @@ struct Range {
 static std::mutex rangesMx;
 static std::vector<Range> ranges;
 static ULONGLONG t0;
+static std::atomic<bool> watching, watched{true};
 static VKAPI_ATTR VkBool32 VKAPI_CALL on_range(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
                                                const VkDebugUtilsMessengerCallbackDataEXT* d, void*) {
   for (auto* n = (const VkBaseInStructure*)d->pNext; n; n = n->pNext) {
@@ -284,8 +285,14 @@ static void watch_faults(PFN_vkGetDeviceProcAddr gdpa) {
   VkFence f;
   if (!fence || !status || !info || fence(dev, &fc, 0, &f) < 0) die("no fault information", 0);
   printf("watching for faults\n");
+  watching = true;
+  watched = false;
   std::thread([=] {
-    while (status(dev, f) != VK_ERROR_DEVICE_LOST) Sleep(5);
+    while (watching && status(dev, f) != VK_ERROR_DEVICE_LOST) Sleep(5);
+    if (!watching) {
+      watched = true;
+      return;
+    }
     printf("DEVICE LOST at %llu ms\n", GetTickCount64() - t0);
     VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
     VkResult r = info(dev, &n, 0);
@@ -312,6 +319,7 @@ static void watch_faults(PFN_vkGetDeviceProcAddr gdpa) {
       if (below) printf(" nearest below:\n"), show(*below);
     }
     printf("end of fault information\n");
+    watched = true;
   }).detach();
 }
 int main(int c, char** v) {
@@ -709,6 +717,8 @@ int main(int c, char** v) {
   vkDeviceWaitIdle(dev);
   vkDestroySwapchainKHR(dev, sw, 0);
   vkDestroySurfaceKHR(inst, su, 0);
+  watching = false;
+  while (!watched) Sleep(1);
   vkDestroyDevice(dev, 0);
   printf("device gone\n");
   ExitProcess(0);

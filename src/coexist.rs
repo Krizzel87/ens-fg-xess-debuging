@@ -283,7 +283,7 @@ fn hook_fn(k: usize) -> usize {
 }
 
 /// Writes `hook` into the 8-byte import slot `at`; the previous value, or None.
-fn swap_slot(at: usize, hook: usize) -> Option<usize> {
+pub fn swap_slot(at: usize, hook: usize) -> Option<usize> {
     rd::<usize>(at)?;
     let mut old = 0u32;
     // SAFETY: one 8-byte, 8-aligned slot inside a module's import address table.
@@ -297,9 +297,9 @@ fn swap_slot(at: usize, hook: usize) -> Option<usize> {
     }
 }
 
-/// The import slots of `base` that import GetProcAddress by name from kernel32 / kernelbase /
-/// an api-ms-win-core-libraryloader set, whatever they hold now.
-fn gpa_slots(base: usize) -> Vec<usize> {
+/// The import slots of `base` that import `func` by name from kernel32 / kernelbase / an
+/// api-ms-win-core set, whatever they hold now.
+pub fn import_slots(base: usize, func: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     let Some((size, rva, len)) = pe_dir(base, 1) else { return out };
     if rva == 0 || len < 20 || rva + len > size {
@@ -316,7 +316,7 @@ fn gpa_slots(base: usize) -> Vec<usize> {
             continue;
         }
         let dll = crate::safe_cstr(base + name).map(|v| v.to_ascii_lowercase()).unwrap_or_default();
-        if !(dll == b"kernel32.dll" || dll == b"kernelbase.dll" || dll.starts_with(b"api-ms-win-core-libraryloader-")) {
+        if !(dll == b"kernel32.dll" || dll == b"kernelbase.dll" || dll.starts_with(b"api-ms-win-core-")) {
             continue;
         }
         let names = if oft != 0 && oft < size { oft } else { ft };
@@ -328,7 +328,7 @@ fn gpa_slots(base: usize) -> Vec<usize> {
             if thunk & (1 << 63) != 0 || thunk as usize + 2 >= size {
                 continue;
             }
-            if crate::safe_cstr(base + thunk as usize + 2).as_deref() == Some(b"GetProcAddress".as_slice()) {
+            if crate::safe_cstr(base + thunk as usize + 2).as_deref() == Some(func) {
                 out.push(base + ft + j * 8);
             }
         }
@@ -340,7 +340,7 @@ fn gpa_slots(base: usize) -> Vec<usize> {
 fn patch_iat(base: usize, k: usize) -> usize {
     let hook = hook_fn(k);
     let mut n = 0;
-    for at in gpa_slots(base) {
+    for at in import_slots(base, b"GetProcAddress") {
         let Some(prev) = rd::<usize>(at) else { continue };
         if prev == 0 || prev == hook_fn(0) || prev == hook_fn(1) {
             continue;
@@ -625,7 +625,7 @@ unsafe extern "system" fn fake_gpa(m: HMODULE, name: *const u8) -> *mut c_void {
 /// Our own DLL imports GetProcAddress too: hook its slot like Kiln hooks the game's, patch over
 /// it, check both lookups, put everything back.
 fn selftest_chain(me: usize) -> bool {
-    let slots = gpa_slots(me);
+    let slots = import_slots(me, b"GetProcAddress");
     let Some(&slot) = slots.first() else {
         log("SELFTEST coexist: chain: no GetProcAddress import slot found in our own DLL");
         return false;
