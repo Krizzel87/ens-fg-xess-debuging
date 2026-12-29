@@ -142,6 +142,8 @@ picture stands still for a moment then. It uses the same MFGUnlocker.dll, also o
 loads it when the row is On and XeSS FG is selected.
   * If a mode does not show all its frames, XeSS FG goes back to 2x until you switch the row off and on.
   * If the game crashes with it, the row is Off at the next start.
+  * With it on, the frame limit of RivaTuner (RTSS) does not count the generated frames of XeSS FG.
+    Use the "XeLL Frame Limit" row instead; it counts them.
   * RTX 20 / 30 / 40: after a crash with the DLSS FG Unlocker this row is missing until "DLSS FG
     Unlocker" is set to On and the game is restarted.
 
