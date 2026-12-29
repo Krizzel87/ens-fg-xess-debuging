@@ -7,6 +7,7 @@
 //     none: no image without UI; hud: with one (SDR); rgba: with one and a UI image (HDR)
 //   RESIZE=n / FLIP=n (environment): every n frames another window size / the other of SDR and HDR
 //   OLDFIRST=1: the old swap-chain is destroyed before the new one is made, as some game builds do
+//   WORKER=1: a second thread submits to a queue of its own all the time
 //   SHOTS=n: photos of the window while it runs (<out.bmp>.shots: frame number, then the pixels)
 #include <algorithm>
 #include <execution>
@@ -220,7 +221,12 @@ int main(int c, char** v) {
     if (q.vendorID == 0x10de) pd = pds[i];
   }
   float pr[] = {1};
-  VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, 0, 1, pr};
+  VkDeviceQueueCreateInfo qc[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, 0, 1, pr},
+                                   {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, 2, 1, pr}};
+  uint32_t families = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(pd, &families, 0);
+  const bool worker = getenv("WORKER") && families > 2;
+  if (getenv("WORKER") && !worker) die("no third queue family", families);
   VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   f13.synchronization2 = 1;
   VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
@@ -228,7 +234,7 @@ int main(int c, char** v) {
   f12.bufferDeviceAddress = 1;
   f12.descriptorIndexing = 1;
   const char* de[] = {"VK_KHR_swapchain", "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
-  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &qc, 0, 0, 3, de};
+  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, worker ? 2u : 1u, qc, 0, 0, 3, de};
   VK(vkCreateDevice(pd, &dc, 0, &dev));
   auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
 #define L2(n)                                                                                                       \
@@ -383,6 +389,17 @@ int main(int c, char** v) {
     fclose(f);
     printf("shots %d\n", k);
   });
+  std::thread submitter([&] {
+    if (!worker) return;
+    VkQueue own;
+    vkGetDeviceQueue(dev, 2, 0, &own);
+    uint64_t n = 0;
+    while (!stop) {
+      VK(vkQueueSubmit(own, 0, 0, 0));
+      ++n;
+    }
+    printf("worker: %llu submits\n", (unsigned long long)n);
+  });
   for (int fr = 0; fr < N; ++fr) {
     cur = fr;
     const bool flip = FLIP && fr % FLIP == FLIP - 1, size = RESIZE && fr % RESIZE == RESIZE - 1;
@@ -477,6 +494,7 @@ int main(int c, char** v) {
   }
   stop = true;
   shooter.join();
+  submitter.join();
   Sleep(400);
   HDC w = GetDC(hw), md = CreateCompatibleDC(w);
   BITMAPINFO b{};

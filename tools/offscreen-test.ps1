@@ -28,6 +28,8 @@ $cases = @(
         Want = "FG: state rc=0 .*presented/frame=2", "FSR: generating \(frame 32", "XeSS FG output: .*VkFormat 64", "XeSS FG output: .*VkFormat 44", "XeFG-Ergebnis jetzt 0" }
     @{ Name = "nodlss"; Lane = 1; Frames = 1400; Ini = "dlssg=0", "fg_backend=2", "fg_test_cycle=200"; Env = @{ OLDFIRST = "1"; RESIZE = "170" }
         Want = "FSR: generating \(frame 32", "Stand: 120 Bilder vom Spiel, 23\d ausgegeben" }
+    @{ Name = "threads"; Lane = 1; Frames = 1700; Ini = "fg_backend=3", "fg_mode=2", "fg_test_cycle=130"; Env = @{ WORKER = "1" }
+        Want = "TEST: XeSS FG -> FSR FG", "TEST: XeSS FG -> DLSS FG", "TEST: XeSS FG -> Off"; Never = , "still in use after"; Out = "worker: \d{4,} submits" }
     @{ Name = "giveup"; Lane = 1; Frames = 600; Ini = , "fg_backend=2"; Env = @{ ENS_GIVE_UP = "300" }; Want = , "FSR: generating \(frame 32" }
     @{ Name = "xess6"; Lane = 2; Frames = 1000; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Want = "6x works", $x6 }
     @{ Name = "nounlock"; Lane = 2; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "none"; Want = , $x2; Never = , "x works" }
@@ -43,7 +45,14 @@ $cases = @(
 # in every case but "off"; the summary counts the frames whoever showed them
 $want = , "SUMMARY: \d{3,} frames"
 $never = "panic", "CRASH [^G]", "PANIC"
-if ($Only) { $cases = @($cases | Where-Object { $Only -contains $_.Name }) }
+if ($Only) {
+    # with "powershell -File" a list arrives as one string
+    $names = @($Only -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $known = @($cases | ForEach-Object { $_.Name })
+    $unknown = @($names | Where-Object { $known -notcontains $_ })
+    if ($unknown -or -not $names) { throw "no such case: $($unknown -join ', '). There are: $($known -join ', ')" }
+    $cases = @($cases | Where-Object { $names -contains $_.Name })
+}
 
 function Start-Case($c) {
     $game = Join-Path $stage $c.Name
@@ -70,7 +79,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "SHOTS", "ENS_GIVE_UP") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()
