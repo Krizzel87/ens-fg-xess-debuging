@@ -1195,7 +1195,12 @@ fn pre_present() {
         // FSR FG: same gating (inputs every frame, not right after a swap-chain re-creation)
         let fsr_on = effective_backend() == Backend::Fsr && fsr::active() && fr.eval_streak >= 3 && fr.resume_wait == 0;
         fsr::set_generate(fsr_on);
-        diag::state(should > 0 || fsr_on, !fr.dead && (want > 0 || (backend == Backend::Fsr && fsr::active())), miss.as_ref(), fr.resume_wait, (backend != Backend::Fsr).then_some(fr.kept));
+        let how = match (backend, fr.kept) {
+            (Backend::Fsr, _) => "FSR FG",
+            (_, true) => "DLSS FG stayed loaded",
+            (_, false) => "DLSS FG was released meanwhile",
+        };
+        diag::state(should > 0 || fsr_on, !fr.dead && (want > 0 || (backend == Backend::Fsr && fsr::active())), miss.as_ref(), fr.resume_wait, how);
         if let Some((frames, keep)) = mode_change(fr.cur_frames, fr.kept, want, should) {
             if fr.n >= if frames > 0 { fr.on_retry_at } else { fr.off_retry_at } {
                 set_mode_raw(fr, frames, keep);

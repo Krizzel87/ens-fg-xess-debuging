@@ -19,11 +19,14 @@ pub enum Miss {
     Dropped,
     Camera(camera::Report),
     Matrix,
+    /// XeSS FG: an image was not created or used under our eyes yet
+    Untracked,
     /// inputs are there, but Streamline reported this DLSS-G status: off for a while
     Status(u32),
 }
-const KINDS: [&str; 9] = ["upscaler step not run", "other view", "parameters unreadable", "textures unreadable", "inputs dropped", "camera refused", "camera matrix", "Streamline error status", "window or swap-chain change"];
-const K_WINDOW: usize = 8;
+const NKINDS: usize = 10;
+const KINDS: [&str; NKINDS] = ["upscaler step not run", "other view", "parameters unreadable", "textures unreadable", "inputs dropped", "camera refused", "camera matrix", "images not known yet", "Streamline error status", "window or swap-chain change"];
+const K_WINDOW: usize = NKINDS - 1;
 impl Miss {
     /// index into KINDS; the higher one of several in a frame is the one that counts
     fn kind(&self) -> usize {
@@ -35,7 +38,8 @@ impl Miss {
             Miss::Dropped => 4,
             Miss::Camera(_) => 5,
             Miss::Matrix => 6,
-            Miss::Status(_) => 7,
+            Miss::Untracked => 7,
+            Miss::Status(_) => 8,
         }
     }
     pub fn text(&self) -> String {
@@ -47,6 +51,7 @@ impl Miss {
             Miss::Dropped => "the game destroyed the frame's depth / motion vectors before the present".into(),
             Miss::Camera(r) => r.text(),
             Miss::Matrix => "the camera gives no usable matrix".into(),
+            Miss::Untracked => "depth / motion-vector images not known yet".into(),
             Miss::Status(s) => format!("Streamline reported DLSS-G status {s:#x}"),
         }
     }
@@ -75,7 +80,7 @@ pub fn take_miss() -> Miss {
 struct Pause {
     since: Instant,
     frame: u64,
-    kinds: [u32; 9],
+    kinds: [u32; NKINDS],
     longest: f32,
     logged: bool,
 }
@@ -85,7 +90,8 @@ struct Probe {
     worst: f32,
     present: f32,
     head: String,
-    kept: Option<bool>,
+    /// which frame generation, for the log line
+    how: &'static str,
     /// the game made a new swap-chain during the pause: DLSS-G has to be loaded again
     swapped: bool,
     logged: bool,
@@ -102,7 +108,7 @@ struct Diag {
     /// wanted, but not running and not paused: frames in a row
     waiting: u32,
     pauses: u32,
-    kinds: [u32; 9],
+    kinds: [u32; NKINDS],
     paused_ms: f64,
     reloads: u32,
     hitches: u32,
@@ -121,7 +127,7 @@ static DIAG: Mutex<Diag> = Mutex::new(Diag {
     probe: None,
     waiting: 0,
     pauses: 0,
-    kinds: [0; 9],
+    kinds: [0; NKINDS],
     paused_ms: 0.0,
     reloads: 0,
     hitches: 0,
@@ -137,15 +143,14 @@ fn worth_logging(n: u32) -> bool {
 fn ms(from: Instant, to: Instant) -> f32 {
     to.duration_since(from).as_secs_f32() * 1000.0
 }
-fn kinds_text(k: &[u32; 9]) -> String {
+fn kinds_text(k: &[u32; NKINDS]) -> String {
     let t: Vec<String> = k.iter().zip(KINDS).filter(|(n, _)| **n > 0).map(|(n, s)| format!("{s} {n}x")).collect();
     if t.is_empty() { "none".into() } else { t.join(", ") }
 }
 
 /// Once per frame, before the present: is frame generation running, and does the user want it?
-/// `miss` = this frame had no inputs; `kept` = DLSS-G's resources were kept during the pause
-/// (None: FSR FG).
-pub fn state(running: bool, wanted: bool, miss: Option<&Miss>, resume_wait: u32, kept: Option<bool>) {
+/// `miss` = this frame had no inputs; `how` = which one, and what became of it during the pause.
+pub fn state(running: bool, wanted: bool, miss: Option<&Miss>, resume_wait: u32, how: &'static str) {
     let Ok(mut g) = DIAG.lock() else { return };
     let d = &mut *g;
     let was = std::mem::replace(&mut d.running, running);
@@ -164,7 +169,7 @@ pub fn state(running: bool, wanted: bool, miss: Option<&Miss>, resume_wait: u32,
         if logged {
             log(&format!("FG: auto-off at frame {} (#{}): {}", frame(), d.pauses, miss.map(Miss::text).unwrap_or_else(|| format!("window or swap-chain change (waiting {resume_wait} frames)"))));
         }
-        d.pause = Some(Pause { since: now, frame: frame(), kinds: [0; 9], longest: 0.0, logged });
+        d.pause = Some(Pause { since: now, frame: frame(), kinds: [0; NKINDS], longest: 0.0, logged });
         d.kinds[miss.map_or(K_WINDOW, Miss::kind)] += 1;
         d.probe = None;
     }
@@ -192,7 +197,7 @@ pub fn state(running: bool, wanted: bool, miss: Option<&Miss>, resume_wait: u32,
                 worst: 0.0,
                 present: 0.0,
                 head: format!("FG: back on after {} frames / {len:.0} ms (longest frame {:.0} ms; {})", frame() - p.frame, p.longest, kinds_text(&p.kinds)),
-                kept,
+                how,
                 swapped: d.since_swapchain as u64 <= frame() - p.frame + 1,
                 logged: p.logged,
             });
@@ -222,9 +227,21 @@ pub fn note_sleep(t: std::time::Duration) {
 /// After each present of the game: `begin` = our present wrapper was entered, `call` / `called` =
 /// around the real present.
 pub fn frame_end(begin: Instant, call: Instant, called: Instant) {
-    FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     let sleep = SLEEP_US.swap(0, Relaxed) as f32 / 1000.0;
+    frame_times(now, Times { present: ms(call, called), ours: (ms(begin, call) + ms(called, now) - sleep).max(0.0), sleep });
+}
+
+/// Where the time of a frame went, in ms; the rest is the game's.
+pub struct Times {
+    pub present: f32,
+    pub ours: f32,
+    /// waited on purpose, by Reflex or XeLL
+    pub sleep: f32,
+}
+/// Once per frame the game presents, always at the same point of it.
+pub fn frame_times(now: Instant, Times { present, ours, sleep }: Times) {
+    FRAMES.fetch_add(1, Relaxed);
     let mut lines: Vec<String> = Vec::new();
     {
         let Ok(mut g) = DIAG.lock() else { return };
@@ -234,8 +251,6 @@ pub fn frame_end(begin: Instant, call: Instant, called: Instant) {
         d.since_swapchain = d.since_swapchain.saturating_add(1);
         let Some(last) = d.last_end.replace(now) else { return };
         let total = ms(last, now);
-        let present = ms(call, called);
-        let ours = (ms(begin, call) + ms(called, now) - sleep).max(0.0);
         if let Some(p) = d.pause.as_mut() {
             p.longest = p.longest.max(total);
         }
@@ -252,11 +267,7 @@ pub fn frame_end(begin: Instant, call: Instant, called: Instant) {
                     lines.push(format!(
                         "{}; {}; slowest of the next 8 frames {:.0} ms (present call {:.0} ms){}",
                         p.head,
-                        match p.kept {
-                            Some(true) => "DLSS FG stayed loaded",
-                            Some(false) => "DLSS FG was released meanwhile",
-                            None => "FSR FG",
-                        },
+                        p.how,
                         p.worst,
                         p.present,
                         match (slow, p.swapped) {
@@ -275,7 +286,7 @@ pub fn frame_end(begin: Instant, call: Instant, called: Instant) {
             d.worst = d.worst.max(total);
             if worth_logging(d.hitches) {
                 lines.push(format!(
-                    "HITCH #{} at frame {}: {total:.0} ms (usual {:.0} ms): present call {present:.0} ms, this mod {ours:.0} ms, Reflex wait {sleep:.0} ms, game and the rest {:.0} ms; frame generation {}",
+                    "HITCH #{} at frame {}: {total:.0} ms (usual {:.0} ms): present call {present:.0} ms, this mod {ours:.0} ms, Reflex / XeLL wait {sleep:.0} ms, game and the rest {:.0} ms; frame generation {}",
                     d.hitches,
                     frame(),
                     median(&d.times),
@@ -439,25 +450,25 @@ mod tests {
         miss(Miss::OtherView(1, 1, 2, 2));
         assert_eq!(take_miss(), Miss::Textures);
         assert_eq!(take_miss(), Miss::NotCalled);
-        assert_eq!(kinds_text(&[0; 9]), "none");
-        assert_eq!(kinds_text(&[2, 0, 0, 0, 0, 1, 0, 0, 0]), "upscaler step not run 2x, camera refused 1x");
+        assert_eq!(kinds_text(&[0; NKINDS]), "none");
+        assert_eq!(kinds_text(&[2, 0, 0, 0, 0, 1, 0, 0, 0, 0]), "upscaler step not run 2x, camera refused 1x");
     }
 
     #[test]
     fn pause_is_counted_once_and_ends() {
         let count = || DIAG.lock().unwrap().pauses;
         let before = count();
-        state(true, true, None, 0, Some(false));
-        state(false, true, Some(&Miss::NotCalled), 0, Some(true));
-        state(false, true, Some(&Miss::NotCalled), 0, Some(true));
+        state(true, true, None, 0, "");
+        state(false, true, Some(&Miss::NotCalled), 0, "");
+        state(false, true, Some(&Miss::NotCalled), 0, "");
         assert_eq!(count(), before + 1);
         assert!(DIAG.lock().unwrap().pause.is_some());
-        state(true, true, None, 0, Some(true));
+        state(true, true, None, 0, "came back");
         let d = DIAG.lock().unwrap();
-        assert!(d.pause.is_none() && d.probe.as_ref().is_some_and(|p| p.kept == Some(true)));
+        assert!(d.pause.is_none() && d.probe.as_ref().is_some_and(|p| p.how == "came back"));
         drop(d);
         // switched off by the user: not a pause
-        state(false, false, None, 0, None);
+        state(false, false, None, 0, "");
         assert_eq!(count(), before + 1);
         assert!(DIAG.lock().unwrap().probe.is_none());
     }

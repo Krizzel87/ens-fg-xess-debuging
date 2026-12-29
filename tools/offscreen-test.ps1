@@ -40,7 +40,8 @@ $cases = @(
     @{ Name = "xesshdr"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=2"; Mode = "hdr", "rgba"; Want = , $x2 }
     @{ Name = "bridge"; Lane = 1; Exe = "present_test.exe"; Args = "10de 1 160 1 hdr,flip"; Ini = "fg_backend=3", "fg_mode=4", "xess_fg_unlocker=1", "fg_test_cycle=160"; Out = "all steps passed" }
 )
-# in every case
+# in every case; the summary counts the frames whoever showed them
+$want = , "SUMMARY: \d{3,} frames"
 $never = "panic", "CRASH [^G]", "PANIC"
 if ($Only) { $cases = @($cases | Where-Object { $Only -contains $_.Name }) }
 
@@ -83,7 +84,7 @@ function Test-Case($c) {
     $bad = @()
     if ($c.Late) { $bad += "still running after 120 s, stopped" } elseif ($c.Process.ExitCode -ne 0) { $bad += "exit code $($c.Process.ExitCode): $(($out.Trim() -split "`n")[-1])" }
     if (-not $lines) { $bad += "no log" }
-    foreach ($w in $c.Want) { if ($w -and -not ($lines -match $w)) { $bad += "missing: $w" } }
+    foreach ($w in @($c.Want) + $want) { if ($w -and -not ($lines -match $w)) { $bad += "missing: $w" } }
     foreach ($w in @($c.Never) + $never) { if ($w) { foreach ($l in @($lines -cmatch $w)) { $bad += "not expected: $l" } } }
     if ($c.Out -and $out -notmatch $c.Out) { $bad += "missing in the output: $($c.Out)" }
     if ($Save) {

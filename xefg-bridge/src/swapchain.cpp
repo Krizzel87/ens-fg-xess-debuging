@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -127,6 +128,7 @@ struct State {
 std::atomic<int> g_state{0};  // 0 Vulkan, 2 D3D12 with XeFG, -1 Vulkan and XeFG not possible
 std::atomic<int> g_maxInterpolated{0};
 std::atomic<int> g_shown{1};  // for ensx_last_shown
+std::atomic<uint32_t> g_presentUs{0}, g_waitUs{0};  // for ensx_last_present_us
 
 // The Xefg of the current output for h_submit. Its own lock: State::mx is held during Present.
 std::mutex g_currentMx;
@@ -1108,6 +1110,11 @@ bool d3d_present(Presenter& p, Swap& sw, Slot& t, uint64_t vkValue, uint64_t don
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* info) {
+    using Clock = std::chrono::steady_clock;
+    const auto us = [](Clock::duration d) {
+        return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+    };
+    const auto begin = Clock::now();
     State& s = S();
     std::shared_ptr<ensx::Xefg> pace;
     VkResult result = VK_SUCCESS;
@@ -1200,7 +1207,11 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
         }
     }
     if (result == VK_NOT_READY) return n_present(queue, info);
+    const auto wait = Clock::now();
     if (pace) pace->pace();  // XeLL wartet hier, ohne die Sperre zu halten
+    const auto end = Clock::now();
+    g_waitUs = us(end - wait);
+    g_presentUs = us(end - begin);
     return result;
 }
 
@@ -1327,6 +1338,10 @@ void* ensx_hook(const char* name, void* next) {
 int ensx_state(void) { return g_state.load(); }
 int ensx_max_interpolated(void) { return g_maxInterpolated.load(); }
 int ensx_last_shown(void) { return g_shown.load(); }
+uint32_t ensx_last_present_us(uint32_t* waited) {
+    if (waited) *waited = g_waitUs.load();
+    return g_presentUs.load();
+}
 void ensx_set_limit(uint32_t fps) { g_limit = fps; }
 void ensx_offer_unlocker(void* module) { ensx::unlocker::offer(module); }
 int ensx_unlocker_state(void) { return ensx::unlocker::state(); }

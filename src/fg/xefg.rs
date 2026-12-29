@@ -55,6 +55,7 @@ struct Bridge {
     state: unsafe extern "C" fn() -> i32,
     max_interpolated: unsafe extern "C" fn() -> i32,
     last_shown: unsafe extern "C" fn() -> i32,
+    last_present_us: unsafe extern "C" fn(*mut u32) -> u32,
     set_limit: unsafe extern "C" fn(u32),
     probe: unsafe extern "C" fn(*const u16, *mut u8, i32) -> i32,
     offer_unlocker: unsafe extern "C" fn(usize),
@@ -98,6 +99,7 @@ fn load() -> Option<&'static Bridge> {
                     state: std::mem::transmute(get(c"ensx_state")?),
                     max_interpolated: std::mem::transmute(get(c"ensx_max_interpolated")?),
                     last_shown: std::mem::transmute(get(c"ensx_last_shown")?),
+                    last_present_us: std::mem::transmute(get(c"ensx_last_present_us")?),
                     set_limit: std::mem::transmute(get(c"ensx_set_limit")?),
                     probe: std::mem::transmute(get(c"ensx_probe")?),
                     offer_unlocker: std::mem::transmute(get(c"ensx_offer_unlocker")?),
@@ -108,7 +110,7 @@ fn load() -> Option<&'static Bridge> {
         .as_ref()
 }
 
-// Apart from ensx_offer_unlocker, these only read or store an atomic in the bridge: they may be called
+// Apart from ensx_offer_unlocker, these only read or store atomics in the bridge: they may be called
 // from its callbacks, and before the game has a device.
 
 /// ensx_state (0 until the bridge is loaded): 0 = Vulkan shows the picture, 2 = the bridge does,
@@ -133,6 +135,14 @@ pub fn max_interpolated() -> u32 {
 fn last_shown() -> u32 {
     // SAFETY: see above.
     bridge().map_or(1, |b| unsafe { (b.last_shown)() }.clamp(0, 6) as u32)
+}
+
+/// The game's last vkQueuePresentKHR as a whole, and how much of it XeLL waited, in ms.
+fn last_present() -> (f32, f32) {
+    let mut waited = 0;
+    // SAFETY: see above; `waited` is writable.
+    let all = bridge().map_or(0, |b| unsafe { (b.last_present_us)(&mut waited) });
+    (all as f32 / 1000.0, waited as f32 / 1000.0)
 }
 
 pub const UNLOCKER_REFUSED: i32 = -1;
@@ -279,6 +289,9 @@ fn missed<T>(why: usize) -> Option<T> {
     if n == 1 || n % 1800 == 0 {
         log(&format!("XeFG: no depth / motion data: {} (#{n})", WHY[why]));
     }
+    if why >= 2 {
+        diag::miss(diag::Miss::Untracked);
+    }
     None
 }
 
@@ -372,7 +385,13 @@ fn limits() {
 unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut FrameData) -> i32 {
     /// the frame before had depth / motion data
     static FILLED: AtomicBool = AtomicBool::new(false);
-    catch_unwind(|| {
+    /// this function's own time during the present before, in us
+    static OURS: AtomicU32 = AtomicU32::new(0);
+    let begin = std::time::Instant::now();
+    let filled = catch_unwind(|| {
+        let (all, sleep) = last_present();
+        let ours = OURS.load(Relaxed) as f32 / 1000.0;
+        diag::frame_times(begin, diag::Times { present: (all - sleep - ours).max(0.0), ours, sleep });
         fsr::note_present_queue(queue); // for a switch to FSR FG
         SWAP.set_size(swap_w, swap_h); // the main-view filter needs it
         with_frame(|fr, s| {
@@ -402,6 +421,8 @@ unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Fra
             }
             false
         };
+        let miss = diag::take_miss();
+        diag::state(filled, on, (!filled).then_some(&miss), 0, "XeSS FG");
         if overlay::visible() {
             overlay::on_frame(Some(last_shown()));
         }
@@ -409,7 +430,9 @@ unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Fra
         FILLED.store(filled, Relaxed);
         filled as i32
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    OURS.store(begin.elapsed().as_micros() as u32, Relaxed);
+    filled
 }
 
 unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, images: *const u64, count: u32) {
@@ -423,6 +446,7 @@ unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, i
         SWAP.set_size(w, h);
         SWAP.has_dst.store(true, SeqCst); // the bridge adds TRANSFER_DST
         hud::note_backbuffers(images);
+        diag::new_swapchain();
         PROBE.store(YES, Relaxed);
         if let Ok(mut history) = HISTORY.lock() {
             *history = None;
