@@ -290,12 +290,12 @@ unsafe extern "system" fn h_upscale(fb: usize, u: usize, params: usize, r9: usiz
 // ------------------------------------------------------------------ settings menu
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct UiStr {
+struct UiStr {
     ptr: usize,
     len: u64,
     hash: u64,
 }
-pub(crate) fn ui_str(s: &'static [u8]) -> UiStr {
+fn ui_str(s: &'static [u8]) -> UiStr {
     // FNV-1a 64 over sign-extended bytes (verified at 0x140aef808); ASCII = plain FNV-1a
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &c in s {
@@ -304,12 +304,8 @@ pub(crate) fn ui_str(s: &'static [u8]) -> UiStr {
     }
     UiStr { ptr: s.as_ptr() as usize, len: s.len() as u64, hash: h }
 }
-/// The game's generic u32 list widget (0 = not found).
-pub fn list_widget() -> usize {
-    LIST_WIDGET.load(Relaxed)
-}
 static OWN_EMPTY: [u8; 1] = [0];
-pub(crate) fn empty_str() -> UiStr {
+fn empty_str() -> UiStr {
     let p = EMPTY_STR.load(Relaxed);
     UiStr { ptr: if p != 0 { p } else { OWN_EMPTY.as_ptr() as usize }, len: 0, hash: 0xcbf2_9ce4_8422_2325 }
 }
@@ -321,7 +317,7 @@ static XESS_UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
 static LIMIT_LIST: OnceLock<usize> = OnceLock::new();
 static MENU_LOGGED: AtomicU32 = AtomicU32::new(0);
 
-fn leaked_list(cell: &OnceLock<usize>) -> usize {
+pub(crate) fn leaked_list(cell: &OnceLock<usize>) -> usize {
     *cell.get_or_init(|| Box::leak(vec![0u8; LIST_SIZE].into_boxed_slice()).as_mut_ptr() as usize)
 }
 
@@ -361,11 +357,11 @@ const MODE_DESC: &[u8] = b"Frames shown per rendered frame. Higher is smoother b
 const LIMIT_DESC: &[u8] = b"Most frames shown per second, generated ones included (Intel XeLL). The rate reached can be somewhat lower. Low limits add input delay.";
 
 /// Draws one list row with the game's own widget: `entries` (value, name) into the leaked list
-/// buffer `l`, styled like the Anti-Aliasing row (`aa`). Returns the value after the user's input.
-fn draw_list(l: usize, aa: usize, entries: &[(u32, &'static [u8])], label: &'static [u8], desc: &'static [u8], active: bool, cur: u32) -> Option<u32> {
+/// buffer `l`, styled like the row above it (`above`, one of the game's). Returns the value after the user's input.
+pub(crate) fn draw_list(l: usize, above: usize, entries: &[(u32, &'static [u8])], label: &'static [u8], desc: &'static [u8], active: bool, cur: u32) -> Option<u32> {
     let w = LIST_WIDGET.load(Relaxed);
-    let mut aa_tail = [0u8; 0x10];
-    if w == 0 || entries.is_empty() || entries.len() > 64 || !safe_read(aa + 0xc38, &mut aa_tail) {
+    let mut tail = [0u8; 0x10];
+    if w == 0 || entries.is_empty() || entries.len() > 64 || !safe_read(above + 0xc38, &mut tail) {
         return None;
     }
     // SAFETY: l is our own leaked, writable LIST_SIZE buffer; only the UI thread touches it
@@ -381,8 +377,8 @@ fn draw_list(l: usize, aa: usize, entries: &[(u32, &'static [u8])], label: &'sta
         *p.add(0xc00) = entries.len() as u8;
         (p.add(0xc08) as *mut UiStr).write_unaligned(ui_str(label));
         (p.add(0xc20) as *mut UiStr).write_unaligned(if desc.is_empty() { empty_str() } else { ui_str(desc) });
-        std::ptr::copy_nonoverlapping(aa_tail.as_ptr(), p.add(0xc38), 0x10);
-        *p.add(0xc3c) = (aa_tail[4] != 0 && active) as u8;
+        std::ptr::copy_nonoverlapping(tail.as_ptr(), p.add(0xc38), 0x10);
+        *p.add(0xc3c) = (tail[4] != 0 && active) as u8;
     }
     let mut v = cur;
     type W = unsafe extern "system" fn(usize, *mut u32) -> usize;
