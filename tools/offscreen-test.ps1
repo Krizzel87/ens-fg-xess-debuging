@@ -33,6 +33,9 @@ $cases = @(
     @{ Name = "threads"; Lane = 1; Frames = 1700; Ini = "fg_backend=3", "fg_mode=2", "fg_test_cycle=130"; Env = @{ WORKER = "1" }
         Want = "TEST: XeSS FG -> FSR FG", "TEST: XeSS FG -> DLSS FG", "TEST: XeSS FG -> Off"; Never = , "still in use after"; Out = "worker: \d{4,} submits" }
     @{ Name = "giveup"; Lane = 1; Frames = 600; Ini = , "fg_backend=2"; Env = @{ ENS_GIVE_UP = "300" }; Want = , "FSR: generating \(frame 32" }
+    # the driver refuses a shader pipeline of FSR FG: the log names it, and the game goes on without
+    @{ Name = "fsrfail"; Lane = 1; Uncounted = $true; Frames = 500; Ini = , "fg_backend=2"; Env = @{ ENS_FSR_FAIL = "1" }
+        Want = "FSR:   it failed after", "FidelityFX Vulkan call: vkCreateComputePipelines .* -> -13"; Never = , "FSR: generating" }
     # the driver scales every other swap-chain up to the window, as in the game's fullscreen
     @{ Name = "scaling"; Lane = 1; Frames = 1500; Ini = "fg_backend=2", "fg_test_cycle=310"; Env = @{ SCALING = "1"; RESIZE = "70" }
         Want = , "FSR: generating \(frame 32"; Out = "rebuilt \d\d times" }
@@ -53,6 +56,11 @@ $cases = @(
     @{ Name = "nounlock"; Lane = 2; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "none"; Want = , $x2; Never = , "x works" }
     @{ Name = "wrongdll"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Unlocker = "libxell.dll"; Want = "XeSS FG goes on without it", $x2; Never = , "x works" }
     @{ Name = "marker"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=6", "xess_fg_unlocker=1"; Marker = $true; Want = '"XeSS FG Unlocker" is off now', $x2; Never = , "x works" }
+    # another tool (OptiScaler) hands the mod itself out when the mod loads Windows' vulkan-1.dll
+    @{ Name = "samename"; Lane = 2; Frames = 400; Ini = "fg_backend=1", "fg_mode=2"; Env = @{ SAMENAME = "1" }; Want = , "FG: state rc=0 .*presented/frame=2" }
+    # OptiScaler + Kiln: Windows' vulkan-1.dll is in the process before the mod
+    @{ Name = "winfirst"; Lane = 1; Frames = 2600; Ini = "fg_backend=1", "fg_mode=2", "fg_test_cycle=200"; Env = @{ WINFIRST = "1" }
+        Want = "LOOKUP: Windows' vulkan-1.dll was loaded before", "FG: state rc=0 .*presented/frame=2", "FSR: generating \(frame 32", $x2, "TEST: FSR FG -> XeSS FG" }
     @{ Name = "off"; Lane = 2; Uncounted = $true; Frames = 300; Ini = , "frame_generation=0"; Never = "status: \d+ frames", "FSR: generating", "presented/frame=[2-6]" }
     @{ Name = "noxess"; Lane = 3; Frames = 300; Ini = "fg_backend=3", "xess=0"; Never = "status: \d+ frames", "XeFG: unlocker" }
     @{ Name = "limit"; Lane = 2; Frames = 650; Ini = "fg_backend=3", "fg_mode=2", "xefg_limit=120"; Want = $x2, "status: 600 .* 1(0\d|1\d|2[0-2])\.\d shown/s" }
@@ -101,7 +109,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG", "SAMENAME", "WINFIRST", "ENS_FSR_FAIL") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()

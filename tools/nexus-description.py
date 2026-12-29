@@ -19,6 +19,11 @@ def norm(text):
     return "\n".join(line.rstrip() for line in html.unescape(text).split("\n")).strip()
 
 
+def flat(text):
+    """For comparing: the website's editor swaps spaces and no-break spaces when the page is saved."""
+    return text.replace("\u00a0", " ")
+
+
 def call(method="GET", body=None, key=None):
     headers = {"User-Agent": "ens-fg-release", "Content-Type": "application/json"}
     if key:
@@ -42,11 +47,11 @@ def main():
     if len(want) < 500:
         sys.exit(f"{FILE} is empty or cut off: nothing sent")
     now = live()
-    if now == want:
+    if flat(now) == flat(want):
         print("The page already has this description.")
         return
     known = [norm(git("show", f"{c}:{FILE}")) for c in git("log", "--diff-filter=AM", "--format=%H", "--", FILE).split()]
-    if now not in known:
+    if flat(now) not in map(flat, known):
         print("\n".join(difflib.unified_diff(known[0].split("\n") if known else [], now.split("\n"), FILE, "Nexus page", lineterm="", n=0)))
         sys.exit("The page was edited on the website: nothing sent. Copy that text into the file first.")
     print("\n".join(difflib.unified_diff(now.split("\n"), want.split("\n"), "Nexus page", FILE, lineterm="", n=0)))
@@ -59,7 +64,7 @@ def main():
     except urllib.error.HTTPError as e:
         sys.exit(f"Nexus refused the change: {e.code} {e.read().decode(errors='replace')[:500]}")
     for _ in range(6):
-        if live() == want:
+        if flat(live()) == flat(want):
             print("Description updated.")
             return
         time.sleep(5)

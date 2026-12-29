@@ -98,6 +98,7 @@ typedef struct EnsxInit {
     /* Each acquire on a XeSS FG swap-chain: 1 = have the game make a new swap-chain (the image is
        acquired all the same, the game is told VK_SUBOPTIMAL_KHR). */
     int (*leave)(void);
+    uint32_t uiInterpolated;  /* 1 = XeSS FG interpolates the HUD and menus with the scene */
 } EnsxInit;
 
 ENSXEFG_API void  ensx_present_init(const EnsxInit*);

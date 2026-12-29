@@ -322,6 +322,33 @@ static void watch_faults(PFN_vkGetDeviceProcAddr gdpa) {
     watched = true;
   }).detach();
 }
+// SAMENAME: what OptiScaler's newer builds do to every load of a "vulkan-1.dll", also with a full path: the
+// caller gets the module Windows finds under the bare name, which is the mod
+static HMODULE WINAPI loadSameName(const wchar_t* path) {
+  HMODULE m = LoadLibraryW(path);
+  const wchar_t* file = wcsrchr(path, L'\\');
+  if (m && file && !_wcsicmp(file + 1, L"vulkan-1.dll")) GetModuleHandleExW(0, L"vulkan-1", &m);
+  return m;
+}
+static bool replaceImport(HMODULE in, const char* name, void* with) {
+  auto base = (uint8_t*)in;
+  auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+  auto d = (IMAGE_IMPORT_DESCRIPTOR*)(base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+  int done = 0;
+  for (; d->Name; d++) {
+    auto names = (IMAGE_THUNK_DATA*)(base + d->OriginalFirstThunk), slots = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
+    for (; names->u1.AddressOfData; names++, slots++) {
+      if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+      if (strcmp(((IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name, name)) continue;
+      DWORD old;
+      if (!VirtualProtect(&slots->u1.Function, 8, PAGE_READWRITE, &old)) return false;
+      slots->u1.Function = (ULONGLONG)with;
+      VirtualProtect(&slots->u1.Function, 8, old, &old);
+      done++;
+    }
+  }
+  return done > 0;
+}
 int main(int c, char** v) {
   t0 = GetTickCount64();
   setvbuf(stdout, 0, _IONBF, 0);
@@ -332,8 +359,13 @@ int main(int c, char** v) {
   const float STEP = getenv("STEP") ? (float)atof(getenv("STEP")) : 10;
   const int PAN = getenv("PAN") ? atoi(getenv("PAN")) : 0;
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  // as with Kiln while OptiScaler has loaded Windows' Vulkan already; the game asks by name
+  if (getenv("WINFIRST") && !LoadLibraryExA("vulkan-1.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32)) die("WINFIRST", GetLastError());
   HMODULE m = LoadLibraryExA((dir + "\\vulkan-1.dll").c_str(), 0, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!m) die("mod", GetLastError());
+  if (LoadLibraryA("vulkan-1.dll") != m || LoadLibraryW(L"vulkan-1.dll") != m || GetModuleHandleA("vulkan-1.dll") != m)
+    die("the game gets another vulkan-1.dll", 0);
+  if (getenv("SAMENAME") && !replaceImport(m, "LoadLibraryW", (void*)loadSameName)) die("SAMENAME", 0);
   auto T_in = (void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))GetProcAddress(
       m, "ens_test_inputs");
   auto T_hud = (void (*)(void*, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,

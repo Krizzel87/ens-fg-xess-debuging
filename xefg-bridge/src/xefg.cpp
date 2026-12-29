@@ -70,6 +70,12 @@ struct Xefg::Impl {
     uint64_t lastOutput{};
     ULONGLONG since{};
     LARGE_INTEGER last{}, freq{};  // GetTickCount64 is too coarse for frame times (10-16 ms)
+    bool uiInterpolated{};
+    // XeLL's marks since the last status line: frames whose first submit was seen before Present, how
+    // long before (QPC ticks), and submits on other queues that came earlier (they do not count).
+    std::atomic<int64_t> firstSubmit{};
+    std::atomic<uint32_t> early{}, others{};
+    std::atomic<int64_t> earlyTicks{};
     std::atomic<int64_t> sleepTicks{};  // since the last status line: XeLL's wait (game thread)
     double presentMs{};                 // and Present (present thread)
     LARGE_INTEGER presentStart{};
@@ -154,6 +160,8 @@ Xefg::~Xefg() {
     if (p->xell && p->xellDestroyContext) p->xellDestroyContext(p->xell);  // only after XeFG
 }
 
+void Xefg::interpolateUi(bool on) { p->uiInterpolated = on; }
+
 bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
                 const DXGI_SWAP_CHAIN_DESC1& desc, IDXGISwapChain3** out) {
     Impl& s = *p;
@@ -171,8 +179,11 @@ bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
     // By default XeSS FG interpolates the HUD and menus with the scene (ghosting in menus) and only
     // looks at the HUD-less image. With composition it generates from the HUD-less image and puts
     // the UI of the rendered frame on top.
-    s.check("xefgSwapChainSetUiCompositionState",
-            s.xefgSwapChainSetUiCompositionState(s.fg, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED));
+    if (s.uiInterpolated)
+        say(s.log, "HUD and menus are interpolated (xefg_ui=0)");
+    else
+        s.check("xefgSwapChainSetUiCompositionState",
+                s.xefgSwapChainSetUiCompositionState(s.fg, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED));
     xell_sleep_params_t sleep{};
     sleep.bLowLatencyMode = 1;
     const int sr = s.xellSetSleepMode(s.xell, &sleep);
@@ -214,13 +225,29 @@ void Xefg::disable() {
 
 // XeLL lets a frame start so that its first GPU work arrives when the GPU is done with the last
 // frame. That is the game's first submit, not our copy at the end of the frame.
-void Xefg::gameSubmit() {
-    if (!p->ready || p->submitted.exchange(true)) return;
-    p->marker(XELL_SIMULATION_END);
-    p->marker(XELL_RENDERSUBMIT_START);
+void Xefg::gameSubmit(bool frame) {
+    Impl& s = *p;
+    if (!s.ready || s.submitted) return;
+    if (!frame) { ++s.others; return; }
+    if (s.submitted.exchange(true)) return;
+    s.marker(XELL_SIMULATION_END);
+    s.marker(XELL_RENDERSUBMIT_START);
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    s.firstSubmit = now.QuadPart;
 }
 
-void Xefg::submitBegin() { gameSubmit(); }  // if the game submitted nothing itself
+void Xefg::submitBegin() {
+    Impl& s = *p;
+    if (const int64_t first = s.firstSubmit.exchange(0)) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        s.earlyTicks += now.QuadPart - first;
+        ++s.early;
+    }
+    gameSubmit(true);  // if the game submitted nothing itself
+    s.firstSubmit = 0;
+}
 
 void Xefg::submitEnd() { p->marker(XELL_RENDERSUBMIT_END); }
 
@@ -334,6 +361,10 @@ void Xefg::afterPresent(uint32_t id) {
         const double n = static_cast<double>(std::max<uint64_t>(s.rendered - s.lastRendered, 1));
         say(s.log, "per rendered frame: XeLL waits %.2f ms, Present takes %.2f ms",
             s.sleepTicks.exchange(0) * 1000.0 / s.freq.QuadPart / n, s.presentMs / n);
+        const uint32_t early = s.early.exchange(0), others = s.others.exchange(0);
+        const double ticks = static_cast<double>(s.earlyTicks.exchange(0));
+        say(s.log, "XeLL: first submit seen in %.0f %% of the frames, %.2f ms before Present; %.2f submits per frame on other queues before it; limit %u/s",
+            100.0 * early / n, early ? ticks * 1000.0 / s.freq.QuadPart / early : 0.0, others / n, s.limit);
         s.presentMs = 0;
         s.since = now;
         s.lastRendered = s.rendered;

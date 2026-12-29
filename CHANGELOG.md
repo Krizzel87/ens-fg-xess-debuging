@@ -4,6 +4,33 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.3.2] - 2026-12-30
+
+### Fixed
+- OptiScaler together with Kiln: the mod was loaded, but did nothing (no menu rows, no new `ens-fg.log`).
+  The likely cause is that OptiScaler loads Windows' `vulkan-1.dll` before the mod and the game then uses
+  that one. The game gets the mod in that case now. Not yet confirmed with OptiScaler itself: reports are
+  welcome.
+- XeSS FG on Intel Arc: the frame rate stayed below the "XeLL Frame Limit". Only what the game sends to
+  its main graphics queue counts as the start of a frame now, which should fix it. Not yet confirmed on
+  an Arc card.
+- FSR FG: when the graphics driver refuses one of its shaders, the mod goes on without FSR FG. The game
+  could crash.
+
+### Changed
+- The "XeSS FG Unlocker" switch is no longer shown on Intel cards. MFG-Unlocker does not support them, so
+  5x and 6x, announced for Intel Arc in 1.3.1, do not work there. XeSS FG 2x - 4x work on Intel Arc as
+  before, without the unlocker.
+
+### Added
+- `xefg_ui=0` in `ens-fg.ini`: XeSS FG also interpolates the HUD (smoother map markers, but menus can
+  smear).
+- "48 FPS" in the "XeLL Frame Limit" row.
+- `ens-fg.log` says more when FSR FG does not start, when the HUD is not separated in SDR, and about the
+  XeLL frame limit.
+
+Thanks to Krizzel87 for the tests on Intel Arc and the ideas for the frame limit, `xefg_ui` and 48 FPS.
+
 ## [1.3.1] - 2026-12-29
 
 ### Changed

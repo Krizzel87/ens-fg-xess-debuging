@@ -62,7 +62,8 @@ capability query. The mod therefore asks Streamline again every 300 frames up to
 Intel's XeSS FG makes up to three generated frames per rendered one on Intel Arc and one on other
 makers' cards. With
 `xess_fg_unlocker=1` (default 0; the row *XeSS FG Unlocker (Experimental)*, shown with XeSS FG
-selected) MFG-Unlocker raises that to five. `src/xess_unlock.rs`:
+selected) MFG-Unlocker raises that to five, except on Intel cards: there it refuses
+(`d3d12_route_intel_adapter`), so the row is not shown and the DLL not loaded. `src/xess_unlock.rs`:
 
 1. Once XeSS FG is selected, the DLL is loaded on a thread of its own (on RTX 20 / 30 / 40 it is
    there already). It takes 2 - 3 s; the picture goes on as it was. Loaded this late it does nothing
@@ -81,7 +82,7 @@ start = the game died with it, and the row is switched off. When loading fails, 
 `mfg_unlocker=0` also covers this. With the row off,
 XeSS FG does what the card does by itself: 2x - 4x on Intel Arc, else 2x.
 
-Tested on an RTX 5080. Not tested on Intel Arc and Radeon cards. On the graphics unit of a Ryzen
+Tested on an RTX 5080. Not tested on Radeon cards. On the graphics unit of a Ryzen
 processor 4x made Windows reset the graphics driver.
 
 ## When something fails

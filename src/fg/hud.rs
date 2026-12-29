@@ -746,6 +746,7 @@ fn free_img(d: &Dev, i: Img) {
 
 /// Called once per presented frame: frees images retired at least 16 frames ago.
 pub fn on_present() {
+    let _ = catch_unwind(sdr_watch);
     let n = FRAME_NO.fetch_add(1, Relaxed) + 1;
     let _ = catch_unwind(|| {
         let Some(d) = dev() else { return };
@@ -1272,10 +1273,45 @@ unsafe extern "system" fn w_destroy_fb(dev: usize, fb: u64, alloc: *const c_void
     unsafe { std::mem::transmute::<usize, F>(horig(H_FB_DESTROY))(dev, fb, alloc) }
 }
 
+/// SDR, for the log: what the game's render passes did while no HUD-less image came.
+static SEEN_PASSES: AtomicU32 = AtomicU32::new(0);
+/// ... those on a back-buffer image, by load operation: load, clear, don't care, anything else
+static SEEN_LOADS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// At the end of each frame: says once in a while why the HUD-less image is missing.
+fn sdr_watch() {
+    static MISSED: AtomicU32 = AtomicU32::new(0);
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if !SDR.load(Relaxed) || disabled() || effective_backend() == Backend::Off {
+        return;
+    }
+    if SDR_DONE.load(Relaxed) == FRAME_NO.load(Relaxed) {
+        MISSED.store(0, Relaxed);
+        return;
+    }
+    let missed = MISSED.fetch_add(1, Relaxed) + 1;
+    if missed == 1 {
+        SEEN_PASSES.store(0, Relaxed);
+        SEEN_LOADS.iter().for_each(|c| c.store(0, Relaxed));
+    }
+    if (missed == 300 || missed == 3000) && LINES.fetch_add(1, Relaxed) < 10 {
+        let used = |a: &[AtomicU64; NSLOT]| a.iter().filter(|s| s.load(Relaxed) != 0).count();
+        let l: Vec<u32> = SEEN_LOADS.iter().map(|c| c.load(Relaxed)).collect();
+        let ((w, h), known) = (SWAP.size(), BB.lock().map(|g| g.iter().map(|b| format!("{}x{} format {}", b.w, b.h, b.fmt)).collect::<Vec<_>>()).unwrap_or_default());
+        log(&format!(
+            "FG-HUD: SDR: no hud-less image for {missed} frames. Render passes begun: {}, on a back buffer: {} load, {} clear, {} don't care, {} other. Known: {} views, {} framebuffers, {} without images; swap-chain {w}x{h}, back buffers [{}]",
+            SEEN_PASSES.load(Relaxed), l[0], l[1], l[2], l[3], used(&BB_VIEWS), used(&BB_FBS), used(&IMAGELESS_FBS), known.join(", ")
+        ));
+    }
+}
+
 /// Only while it can matter: SDR swap-chain, HUD separation on, frame generation selected, and
 /// not yet copied this frame.
 fn sdr_armed() -> bool {
-    SDR.load(Relaxed) && !disabled() && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && effective_backend() != Backend::Off
+    let armed = SDR.load(Relaxed) && !disabled() && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && effective_backend() != Backend::Off;
+    if armed {
+        SEEN_PASSES.fetch_add(1, Relaxed);
+    }
+    armed
 }
 
 /// VkRenderPassBeginInfo: pNext @8, renderPass @0x10, framebuffer @0x18; pNext may carry
@@ -1352,6 +1388,7 @@ fn sdr_skip(why: &str) {
 /// without UI -> copy it (once per frame). `layout` = the image's layout right now (the render
 /// pass's initialLayout / the dynamic-rendering imageLayout).
 fn capture(cmd: usize, img: u64, load: u32, layout: u32) {
+    SEEN_LOADS[load.min(3) as usize].fetch_add(1, Relaxed);
     if load != VK_LOAD {
         return; // the game clears / overwrites the back buffer here: not the UI yet
     }

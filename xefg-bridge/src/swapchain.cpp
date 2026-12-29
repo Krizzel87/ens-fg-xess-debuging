@@ -138,6 +138,9 @@ void set_current(std::shared_ptr<ensx::Xefg> fg) {
     g_current.swap(fg);
 }
 std::atomic<uint32_t> g_limit{0};  // the frame limit asked for (ensx_set_limit)
+// The queue the game presents on. Only a submit there is the start of a frame's GPU work: the game
+// loads data on others at any time, also right after XeLL let the next frame begin.
+std::atomic<VkQueue> g_frameQueue{VK_NULL_HANDLE};
 
 State& S() {
     static State* s = new State;  // never destroyed: no clean-up when the process ends
@@ -545,6 +548,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         d.Flags = p->flags;
         ensx::unlocker::start(d3d, s.init.log);  // nothing to do unless it was offered
         p->fg = ensx::Xefg::create(d3d, std::min(s.interpolated, s.mostImages), s.init.log);
+        if (p->fg) p->fg->interpolateUi(s.init.uiInterpolated != 0);
         if (!p->fg || !p->fg->init(queue, factory.Get(), p->child, d, p->chain.ReleaseAndGetAddressOf())) {
             p->chain.Reset();
             return false;
@@ -619,7 +623,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmi
             std::lock_guard<std::mutex> l(g_currentMx);
             fg = g_current;
         }
-        if (fg) fg->gameSubmit();
+        if (fg) fg->gameSubmit(n && queue == g_frameQueue.load());
     }
     const auto l = queue_lock();
     return n_submit(queue, n, infos, fence);
@@ -1164,6 +1168,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
         Swap* sw = (info && info->swapchainCount == 1) ? find(info->pSwapchains[0]) : nullptr;
         if (sw) {
             s.lastPresentQueue = queue;
+            g_frameQueue = queue;
             const uint32_t i = info->pImageIndices[0];
             RECT rc{};
             if (sw->retired || !s.presenter || i >= sw->slots.size() || (s.presenter->fg && s.presenter->fg->broken()))
@@ -1310,6 +1315,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
             s.ready = false;
             s.queues.clear();
             s.lastPresentQueue = VK_NULL_HANDLE;
+            g_frameQueue = VK_NULL_HANDLE;
         }
     }
     n_destroyDevice(dev, a);

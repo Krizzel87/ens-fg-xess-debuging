@@ -36,13 +36,13 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | DLSS FG 3x–6x | GeForce RTX 50 series; RTX 20 / 30 / 40 series with the experimental unlocker |
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
 | XeSS FG 2x | a graphics card with Direct3D 12 |
-| XeSS FG 3x–4x | Intel Arc |
-| XeSS FG up to 6x | the experimental XeSS FG unlocker (untested on AMD and Intel) |
+| XeSS FG 3x–4x | Intel Arc; other cards with the experimental XeSS FG unlocker (untested on AMD) |
+| XeSS FG 5x–6x | the experimental XeSS FG unlocker (not on Intel cards; untested on AMD) |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
 The unlockers are switches in the graphics menu, off by default, and work without a restart:
 *DLSS FG Unlocker (Experimental)* is only shown on RTX 20 / 30 / 40, *XeSS FG Unlocker
-(Experimental)* on every card while XeSS FG is selected.
+(Experimental)* on NVIDIA and AMD cards while XeSS FG is selected.
 
 Developed and tested on a GeForce RTX 5080, with all three frame generations. The DLSS FG Unlocker
 was tested on an RTX 3060 Ti at 2x - 6x; RTX 20 and RTX 40 are untested. XeSS FG was developed by

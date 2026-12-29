@@ -469,6 +469,77 @@ unsafe extern "system" fn x_qfp(pd: usize, n: *mut u32, props: *mut c_void) {
         rec(|| format!("queue families: {}", u32::from_le_bytes(c)));
     }
 }
+// The frame generation context makes its shaders and pipelines through functions it looks up itself:
+// x_gdpa is the lookup it gets. The wrappers only note failures while REC is on.
+macro_rules! noted {
+    ($(($name:literal, $f:ident, $real:ident)),*) => {
+        $(
+            static $real: AtomicUsize = AtomicUsize::new(0);
+            unsafe extern "system" fn $f(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
+                type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
+                // SAFETY: the driver's function of this name (stored before this one was handed out),
+                // original arguments.
+                let r = unsafe { std::mem::transmute::<usize, F>($real.load(SeqCst))(dev, ci, al, out) };
+                if r != 0 {
+                    rec(|| format!(concat!($name, " -> {}"), r));
+                }
+                r
+            }
+        )*
+        fn noted(name: &[u8]) -> Option<(&'static AtomicUsize, usize)> {
+            $(if name == $name.as_bytes() {
+                return Some((&$real, $f as *const () as usize));
+            })*
+            (name == b"vkCreateComputePipelines").then_some((&G_PIPELINES, g_pipelines as *const () as usize))
+        }
+    };
+}
+noted!(
+    ("vkCreateShaderModule", g_shader, G_SHADER),
+    ("vkCreateDescriptorSetLayout", g_set_layout, G_SET_LAYOUT),
+    ("vkCreatePipelineLayout", g_pipe_layout, G_PIPE_LAYOUT),
+    ("vkCreateDescriptorPool", g_pool, G_POOL),
+    ("vkCreateBuffer", g_buffer, G_BUFFER),
+    ("vkCreateImage", g_image, G_IMAGE),
+    ("vkCreateImageView", g_view, G_VIEW),
+    ("vkCreateSampler", g_sampler, G_SAMPLER),
+    ("vkAllocateMemory", g_memory, G_MEMORY)
+);
+static G_PIPELINES: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "system" fn g_pipelines(dev: usize, cache: u64, n: u32, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
+    type F = unsafe extern "system" fn(usize, u64, u32, *const c_void, *const c_void, *mut u64) -> i32;
+    // SAFETY: as in `noted`.
+    let r = unsafe { std::mem::transmute::<usize, F>(G_PIPELINES.load(SeqCst))(dev, cache, n, ci, al, out) };
+    MADE.fetch_add(1, Relaxed);
+    #[cfg(feature = "testhooks")]
+    let r = if std::env::var_os("ENS_FSR_FAIL").is_some() && REC.with(|r| r.get()) && MADE.load(Relaxed) > 5 { -13 } else { r };
+    if r != 0 {
+        rec(|| format!("vkCreateComputePipelines (number {}) -> {r}", MADE.load(Relaxed)));
+    }
+    r
+}
+/// Compute pipelines AMD's library asked for so far.
+static MADE: AtomicU32 = AtomicU32::new(0);
+unsafe extern "system" fn x_gdpa(dev: usize, name: *const std::ffi::c_char) -> usize {
+    let real = crate::sys_gdpa(dev, name);
+    catch_unwind(|| {
+        // SAFETY: vkGetDeviceProcAddr's contract: a NUL-terminated name.
+        let n = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+        if real == 0 {
+            rec(|| format!("{} is not there", String::from_utf8_lossy(n)));
+            return 0;
+        }
+        match noted(n) {
+            Some((slot, f)) => {
+                slot.store(real, SeqCst);
+                f
+            }
+            None => real,
+        }
+    })
+    .unwrap_or(real)
+}
+
 fn bytemuck_u64(v: &mut u64) -> &mut [u8] {
     // SAFETY: u64 is 8 plain bytes.
     unsafe { std::slice::from_raw_parts_mut(v as *mut u64 as *mut u8, 8) }
@@ -563,6 +634,9 @@ fn ffx() -> Option<&'static Ffx> {
         // asks for it by name (it would not search our folder by itself)
         // SAFETY: absolute, NUL-terminated paths; signed AMD DLLs from our own folder.
         let m_fg = unsafe { LoadLibraryW(wide(&fg).as_ptr()) };
+        if !m_fg.is_null() {
+            crate::byname::rebind(m_fg as usize);
+        }
         if !m_fg.is_null() && private_events(m_fg as usize) == 0 {
             log("FSR: AMD's library keeps its shared event names (import not found): another program with FSR frame generation can make the game stand still");
         }
@@ -934,7 +1008,7 @@ pub fn create_chain(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
 
 fn create_chain_inner(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     let f = ffx()?;
-    let s = sys()?;
+    sys()?;
     let gq = GAME_QUEUE.load(SeqCst);
     let gfam = game_queue_family()?;
     let pd = PHYS_DEV.load(SeqCst);
@@ -1066,7 +1140,7 @@ fn create_chain_inner(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     // game's first UI pass; same format as the swap-chain either way
     let hudless = !super::hud::disabled() && (fmt == 64 || (cs == 0 && surface_format(fmt) != 0));
     let hud = Hudless { h: hdr(T_FG_HUDLESS, std::ptr::null()), format: surface_format(fmt) };
-    let backend = FfxBackend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: s.gdpa };
+    let backend = FfxBackend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: x_gdpa as *const () as usize };
     let fver = Version { h: hdr(T_FG_VERSION, &backend.h), version: FG_VERSION };
     let mut fdesc = FgCreate {
         h: hdr(T_FG_CREATE, &fver.h),
@@ -1077,9 +1151,25 @@ fn create_chain_inner(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     };
     let mut fg_ctx = 0usize;
     // SAFETY: documented ffxCreateContext; the chained structs live on our stack.
+    let (began, made) = (std::time::Instant::now(), MADE.load(Relaxed));
+    let _ = REC.try_with(|r| r.set(true));
     let r = in_sl(|| unsafe { (f.create)(&mut fg_ctx, &mut fdesc.h, 0) });
+    let _ = REC.try_with(|r| r.set(false));
+    let lines = REC_LINES.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
     log(&format!("FSR: frame generation context -> {r} (ctx {fg_ctx:#x}, HDR={hdr_cs}, hud-less={hudless})"));
-    if r != 0 || fg_ctx == 0 {
+    // AMD's library can answer OK although the driver refused a pipeline, and crashes when it uses it
+    let refused = lines.iter().any(|l| l.starts_with("vkCreateComputePipelines"));
+    if r != 0 || refused {
+        log(&format!("FSR:   it failed after {} ms, {} compute pipelines asked for, {} failed or missing Vulkan calls", began.elapsed().as_millis(), MADE.load(Relaxed) - made, lines.len()));
+        for l in &lines {
+            log(&format!("FSR:   FidelityFX Vulkan call: {l}"));
+        }
+    }
+    if r != 0 || fg_ctx == 0 || refused {
+        if fg_ctx != 0 {
+            // SAFETY: as above; made a moment ago, never used.
+            unsafe { (f.destroy)(&mut fg_ctx, 0) };
+        }
         let mut c = sc_ctx;
         // its real swap-chain already took the window over: kept for the fallback (KEEP_REAL)
         KEEP_REAL.store(true, SeqCst);

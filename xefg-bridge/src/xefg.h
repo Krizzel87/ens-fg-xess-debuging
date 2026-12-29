@@ -17,12 +17,16 @@ public:
     static std::shared_ptr<Xefg> create(ID3D12Device* device, uint32_t interpolated, Log log);
     ~Xefg();  // The swap-chain has to be released and the GPU done first.
 
+    // The HUD and menus: interpolated with the scene, or (default) taken from the rendered frame.
+    void interpolateUi(bool on);  // before init()
+
     // Creates the proxy swap-chain in the window. Only once per object.
     bool init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
               const DXGI_SWAP_CHAIN_DESC1& desc, IDXGISwapChain3** out);
     void disable();
 
-    void gameSubmit();   // before each vkQueueSubmit of the game, any thread
+    // Before each vkQueueSubmit of the game, any thread. `frame`: it is on the queue the game presents on.
+    void gameSubmit(bool frame);
     void submitBegin();  // before the frame's Vulkan submit
     void submitEnd();
     // Before Present: tag the data (frame = nullptr: none for this frame).

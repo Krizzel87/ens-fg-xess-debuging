@@ -38,6 +38,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+mod byname;
 mod coexist;
 mod dlss;
 mod exports;
@@ -56,6 +57,7 @@ type Pfn = usize;
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> HMODULE;
+    fn GetModuleHandleW(name: *const u16) -> HMODULE;
     fn GetProcAddress(m: HMODULE, name: *const u8) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut HMODULE) -> i32;
     fn GetModuleFileNameW(m: HMODULE, buf: *mut u16, size: u32) -> u32;
@@ -290,6 +292,15 @@ fn dirs() -> &'static (PathBuf, PathBuf) {
     })
 }
 
+/// Windows calls this when the DLL is loaded, before anybody can use it.
+#[no_mangle]
+extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == 1 {
+        let _ = catch_unwind(byname::start);
+    }
+    1
+}
+
 fn sys() -> Option<&'static Sys> {
     SYS.get_or_init(|| {
         let mut buf = vec![0u16; 512];
@@ -301,7 +312,18 @@ fn sys() -> Option<&'static Sys> {
         }
         let p = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("vulkan-1.dll");
         // SAFETY: absolute, NUL-terminated path.
-        let m = unsafe { LoadLibraryW(wide(&p).as_ptr()) };
+        let mut m = unsafe { LoadLibraryW(wide(&p).as_ptr()) };
+        // OptiScaler answers every load of a "vulkan-1.dll" with the module Windows finds under that
+        // bare name, which is this mod: the mod would call itself forever. The system's is loaded by
+        // then and found by its full path.
+        if !m.is_null() && m as usize == own_module() {
+            // SAFETY: absolute, NUL-terminated path; the module stays loaded (loaded above, never freed).
+            m = unsafe { GetModuleHandleW(wide(&p).as_ptr()) };
+            log(&format!("another tool gave this mod instead of Windows' vulkan-1.dll; found by its path: {}", !m.is_null() && m as usize != own_module()));
+            if m as usize == own_module() {
+                m = std::ptr::null_mut();
+            }
+        }
         let gipa = proc(m, "vkGetInstanceProcAddr");
         let gdpa = proc(m, "vkGetDeviceProcAddr");
         log(&format!("system loader {} -> gipa={gipa:#x} gdpa={gdpa:#x}", p.display()));
@@ -325,7 +347,7 @@ struct Cfg {
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 19] = [
+const INI_KEYS: [(&str, &str, &str); 20] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
@@ -344,6 +366,7 @@ const INI_KEYS: [(&str, &str, &str); 19] = [
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_reflex", "1", "# advanced: let the mod run NVIDIA Reflex (needed by DLSS FG)"),
+    ("xefg_ui", "1", "# advanced, XeSS FG: 1 = HUD and menus stay sharp and move at the game's own frame rate, 0 = XeSS FG interpolates them (smoother map markers, but menus can smear)"),
     ("fg_hud_tags", "1", "# advanced: fg_hud_tags=0 gives frame generation no separate HUD image (try it if another mod's on-screen UI flickers with FG on)"),
 ];
 
@@ -586,6 +609,7 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     if m.is_null() {
         return Err(format!("LoadLibrary {} failed", ip.display()));
     }
+    byname::streamline(m as usize);
     let sl_init = proc(m, "slInit");
     let sl_gipa = proc(m, "vkGetInstanceProcAddr");
     let sl_gdpa = proc(m, "vkGetDeviceProcAddr");
@@ -644,6 +668,7 @@ fn state() -> &'static State {
                 return State { sl_gipa: 0, sl_gdpa: 0 };
             }
             log(&format!("==== {VERSION} start, game dir {} ====", game.display()));
+            byname::report();
             if let Some(other) = other_copy_active() {
                 log(&format!("another copy of this mod is the process's vulkan-1.dll ({}): this copy stays a pass-through", other.display()));
                 return State { sl_gipa: 0, sl_gdpa: 0 };

@@ -300,6 +300,12 @@ pub fn swap_slot(at: usize, hook: usize) -> Option<usize> {
 /// The import slots of `base` that import `func` by name from kernel32 / kernelbase / an
 /// api-ms-win-core set, whatever they hold now.
 pub fn import_slots(base: usize, func: &[u8]) -> Vec<usize> {
+    let system = |dll: &[u8]| dll == b"kernel32.dll" || dll == b"kernelbase.dll" || dll.starts_with(b"api-ms-win-core-");
+    imports(base, system).into_iter().filter(|(name, _)| name == func).map(|(_, at)| at).collect()
+}
+/// (function name, import slot) of everything `base` imports by name from the DLLs (lower-case
+/// names) that `want` accepts.
+pub fn imports(base: usize, want: impl Fn(&[u8]) -> bool) -> Vec<(Vec<u8>, usize)> {
     let mut out = Vec::new();
     let Some((size, rva, len)) = pe_dir(base, 1) else { return out };
     if rva == 0 || len < 20 || rva + len > size {
@@ -316,7 +322,7 @@ pub fn import_slots(base: usize, func: &[u8]) -> Vec<usize> {
             continue;
         }
         let dll = crate::safe_cstr(base + name).map(|v| v.to_ascii_lowercase()).unwrap_or_default();
-        if !(dll == b"kernel32.dll" || dll == b"kernelbase.dll" || dll.starts_with(b"api-ms-win-core-")) {
+        if !want(&dll) {
             continue;
         }
         let names = if oft != 0 && oft < size { oft } else { ft };
@@ -328,8 +334,8 @@ pub fn import_slots(base: usize, func: &[u8]) -> Vec<usize> {
             if thunk & (1 << 63) != 0 || thunk as usize + 2 >= size {
                 continue;
             }
-            if crate::safe_cstr(base + thunk as usize + 2).as_deref() == Some(func) {
-                out.push(base + ft + j * 8);
+            if let Some(name) = crate::safe_cstr(base + thunk as usize + 2) {
+                out.push((name, base + ft + j * 8));
             }
         }
     }

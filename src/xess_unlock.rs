@@ -1,10 +1,11 @@
-//! XeSS FG Unlocker (experimental, off by default): XeSS FG 3x - 6x on cards of every maker.
+//! XeSS FG Unlocker (experimental, off by default): XeSS FG 3x - 6x on NVIDIA and AMD cards.
 //!
 //! Intel's XeSS FG makes up to three generated frames per rendered one on Intel Arc, one on other
-//! makers' cards. MFG-Unlocker,
-//! the DLL mfg.rs uses for DLSS FG, lifts that as well. Here it is only loaded once the player has
-//! switched it on and selected XeSS FG, so on an RTX 50 nothing changes for anybody else. (On RTX
-//! 20 / 30 / 40 mfg.rs has loaded it at start-up already.)
+//! makers' cards. MFG-Unlocker, the DLL mfg.rs uses for DLSS FG, lifts that as well, but not on Intel
+//! cards: there it refuses on purpose ("intel_adapter_uses_native_provider"), so the switch is not
+//! shown. Here it is only loaded once the player has switched it on and selected XeSS FG, so on an
+//! RTX 50 nothing changes for anybody else. (On RTX 20 / 30 / 40 mfg.rs has loaded it at start-up
+//! already.)
 //!
 //! Loading takes a few seconds and runs on a thread of its own; the output stays as it is meanwhile.
 //! Then the bridge gets the module, and it takes effect with the next XeSS FG swap-chain.
@@ -49,7 +50,7 @@ fn own_max() -> u32 {
 /// Can this session have it at all: allowed and installed.
 fn possible() -> bool {
     static PRESENT: OnceLock<bool> = OnceLock::new();
-    MAY_LOAD.load(Relaxed) && *PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file())
+    MAY_LOAD.load(Relaxed) && !crate::gpu::game_on_intel() && *PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file())
 }
 /// The unlocker works for XeSS FG in this session (whatever the switch says now).
 fn in_use() -> bool {
@@ -281,7 +282,7 @@ fn verdict(frames: u32, good: u32) -> Option<bool> {
 
 macro_rules! desc {
     ($state:literal) => {
-        concat!("EXPERIMENTAL, may cause crashes or visual glitches. Unlocks up to 6x Intel XeSS Frame Generation. Not tested on AMD and Intel cards yet.", $state).as_bytes()
+        concat!("EXPERIMENTAL, may cause crashes or visual glitches. Unlocks up to 6x Intel XeSS Frame Generation. Not tested on AMD cards yet.", $state).as_bytes()
     };
 }
 const DESC: [&[u8]; 5] = [
