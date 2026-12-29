@@ -311,7 +311,7 @@ struct Cfg {
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 20] = [
+const INI_KEYS: [(&str, &str, &str); 19] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
@@ -329,7 +329,6 @@ const INI_KEYS: [(&str, &str, &str); 20] = [
     ("xess_fg_unlocker", "0", "# EXPERIMENTAL XeSS FG Unlocker: 1 = offer XeSS FG 3x - 6x on GeForce RTX; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
-    ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
     ("fg_reflex", "1", "# advanced: let the mod run NVIDIA Reflex (needed by DLSS FG)"),
     ("fg_hud_tags", "1", "# advanced: fg_hud_tags=0 gives frame generation no separate HUD image (try it if another mod's on-screen UI flickers with FG on)"),
 ];

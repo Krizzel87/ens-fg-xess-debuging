@@ -120,16 +120,15 @@ void ensx_destroy_image(EnsxBridge* b, EnsxImage* img) {
 }
 
 int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat format,
-                      int allow_storage, EnsxImage* out) {
+                      EnsxImage* out) {
     if (!b || !out || !width || !height) return fail("Parameter fehlt", 0);
     *out = EnsxImage{};
     const DXGI_FORMAT dxgi = to_dxgi(format);
     if (dxgi == DXGI_FORMAT_UNKNOWN) return fail("VkFormat nicht unterstuetzt", format);
 
     constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (allow_storage) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 
     // Kann der Treiber dieses Format ueberhaupt importieren?
     VkPhysicalDeviceExternalImageFormatInfo ext{
@@ -154,7 +153,6 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
     desc.MipLevels = 1;
     desc.Format = dxgi;
     desc.SampleDesc.Count = 1;
-    if (allow_storage) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
     ComPtr<ID3D12Resource> res;
     HRESULT hr = b->d3d->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,

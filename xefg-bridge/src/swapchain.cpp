@@ -406,7 +406,7 @@ bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
         vr = s.vk.vkBindImageMemory(dev, t.image, t.memory, 0);
         if (vr != VK_SUCCESS) { logf("vkBindImageMemory -> %d", vr); return false; }
 
-        if (ensx_create_image(s.bridge, sw.width, sw.height, sw.format, 0, &t.shared) != 0) {
+        if (ensx_create_image(s.bridge, sw.width, sw.height, sw.format, &t.shared) != 0) {
             logf("geteilte Textur: %s", ensx_last_error());
             return false;
         }
@@ -866,8 +866,8 @@ bool make_data(Slot& t, const EnsxFrame& f) {
         return true;
     wait_presenter_idle();
     free_data(t);
-    if (ensx_create_image(s.bridge, f.depthWidth, f.depthHeight, VK_FORMAT_R32_SFLOAT, 0, &t.depth) != 0 ||
-        ensx_create_image(s.bridge, f.motionWidth, f.motionHeight, VK_FORMAT_R16G16_SFLOAT, 0, &t.motion) != 0) {
+    if (ensx_create_image(s.bridge, f.depthWidth, f.depthHeight, VK_FORMAT_R32_SFLOAT, &t.depth) != 0 ||
+        ensx_create_image(s.bridge, f.motionWidth, f.motionHeight, VK_FORMAT_R16G16_SFLOAT, &t.motion) != 0) {
         logf("Tiefe/Bewegung: %s", ensx_last_error());
         return false;
     }
@@ -1012,7 +1012,7 @@ bool fetch_data(VkQueue queue, const Swap& sw, Slot& t, EnsxFrame& f) {
     lastHudState = hudState;
     if (unfit) f.hudless = VK_NULL_HANDLE;
     if (f.hudless && !t.hud.image &&
-        ensx_create_image(s.bridge, sw.width, sw.height, sw.format, 0, &t.hud) != 0) {
+        ensx_create_image(s.bridge, sw.width, sw.height, sw.format, &t.hud) != 0) {
         static int n = 0;
         if (n++ < 4) logf("HUD-lose Textur: %s", ensx_last_error());
         f.hudless = VK_NULL_HANDLE;

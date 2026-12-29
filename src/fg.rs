@@ -42,7 +42,6 @@ pub struct FgCfg {
     pub dlssg: bool,
     /// FSR frame generation may be offered (extra queues, AMD DLLs)
     pub fsr: bool,
-    pub tag_copy: bool,
     pub cam_delay: bool,
     pub reflex: bool,
     /// VSync setting before frame generation forced it off, restored when FG goes Off
@@ -66,7 +65,7 @@ pub struct FgCfg {
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, dlssg: true, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, dlssg: true, fsr: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
 }
 /// `xess=0` in the ini: ensxefg_bridge.dll and Intel's DLLs are not loaded.
 pub fn xess_allowed() -> bool {
@@ -99,7 +98,6 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         start_mult: mode.unwrap_or(2).max(2),
         dlssg: b("dlssg", true),
         fsr: b("fsr", true),
-        tag_copy: b("fg_tag_copy", false),
         cam_delay: b("fg_cam_delay", false),
         reflex: b("fg_reflex", true),
         vsync_before: get("fg_vsync_before").and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0),
@@ -282,7 +280,6 @@ const FLAG_MENU_DETECTION: u32 = 1 << 4;
 /// eRetainResourcesWhenOff: "off" only pauses. Without it Streamline frees the DLSS-G feature and
 /// builds it again at the next "on": a freeze of about 0.3 s after every menu.
 const FLAG_RETAIN: u32 = 1 << 3;
-const LIFE_ONLY_VALID_NOW: u32 = 0;
 const LIFE_VALID_UNTIL_PRESENT: u32 = 1;
 const PCL_SIM_START: u32 = 0;
 const PCL_SIM_END: u32 = 1;
@@ -385,7 +382,6 @@ struct Frame {
     sim_end_sent: bool,
     evals_this_frame: u32,
     eval_streak: u32,
-    /// backend the hotkey toggles back to (1 = DLSS, 2 = FSR)
     /// generated frames currently set in Streamline (0 = off)
     cur_frames: u32,
     /// DLSS-G is only paused (a menu): Streamline still holds its resources
@@ -838,15 +834,16 @@ pub fn requested_backend() -> u32 {
         b => b,
     }
 }
-/// DLSS FG is possible on this GPU / FSR FG is possible in this session.
 /// DLSS FG is not offered for a reason that has nothing to do with the graphics card: dlssg=0, or
 /// Streamline failed too often.
 pub fn dlss_switched_off() -> bool {
     !cfg().dlssg || GAVE_UP.load(Relaxed)
 }
+/// DLSS FG is possible on this GPU.
 pub fn dlss_available() -> bool {
     enabled() && !GAVE_UP.load(Relaxed) && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked()
 }
+/// FSR FG is possible in this session.
 pub fn fsr_available() -> bool {
     enabled() && !GAVE_UP.load(Relaxed) && cfg().fsr && fsr::available()
 }
@@ -1122,7 +1119,7 @@ fn pre_present() {
             if fsr::active() {
                 fsr_stash(fr, &inp);
             } else if s.dlssg_set.is_some() {
-                submit(fr, s, &inp, 0, "upscaler hook");
+                submit(fr, s, &inp);
             }
         }
         // hud-less / UI were tagged before but not in the last frames (HUD replay / SDR copy missed,
@@ -2858,9 +2855,9 @@ fn make_resource(slot: usize, t: &Tex, default_usage: u32) -> Resource {
     }
 }
 
-/// Constants + depth/MV tags for the frame of `fr.token`. cmd = 0 is allowed (all tags are
-/// eValidUntilPresent; the layout passed is the one at present time).
-fn submit(fr: &mut Frame, s: &Sl, inp: &Inputs, cmd: usize, src: &str) {
+/// Constants + depth/MV tags for the frame of `fr.token`. No command buffer is passed: all tags are
+/// eValidUntilPresent, and the layout is the one at present time.
+fn submit(fr: &mut Frame, s: &Sl, inp: &Inputs) {
     fr.evals_this_frame += 1;
     let Some(now) = inp.cam else {
         fr.evals_this_frame = 0; // keeps FG gated off
@@ -2891,14 +2888,13 @@ fn submit(fr: &mut Frame, s: &Sl, inp: &Inputs, cmd: usize, src: &str) {
     let d = make_resource(0, &inp.depth, 0x01 | 0x04 | 0x20);
     let m = make_resource(1, &inp.mv, 0x04 | 0x08 | 0x10);
     fr.res = [d, m];
-    let life = if cfg().tag_copy && cmd != 0 { LIFE_ONLY_VALID_NOW } else { LIFE_VALID_UNTIL_PRESENT };
     let ext = [0, 0, rw, rh];
     let tags = [
-        ResourceTag { b: base(G_TAG, 1), resource: &fr.res[0], ty: BUF_DEPTH, lifecycle: life, extent: ext },
-        ResourceTag { b: base(G_TAG, 1), resource: &fr.res[1], ty: BUF_MVEC, lifecycle: life, extent: ext },
+        ResourceTag { b: base(G_TAG, 1), resource: &fr.res[0], ty: BUF_DEPTH, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: ext },
+        ResourceTag { b: base(G_TAG, 1), resource: &fr.res[1], ty: BUF_MVEC, lifecycle: LIFE_VALID_UNTIL_PRESENT, extent: ext },
     ];
     // SAFETY: documented signature; tags/resources live in `fr` (static) past the call.
-    let rc_t = in_sl(|| unsafe { (s.set_tag)(fr.token, &VP, tags.as_ptr(), 2, cmd) });
+    let rc_t = in_sl(|| unsafe { (s.set_tag)(fr.token, &VP, tags.as_ptr(), 2, 0) });
     if rc_c != 0 {
         note_err(fr, "slSetConstants", rc_c);
     }
@@ -2911,7 +2907,7 @@ fn submit(fr: &mut Frame, s: &Sl, inp: &Inputs, cmd: usize, src: &str) {
         fr.detail_logged += 1;
         fr.last_logged_rc = (rc_c, rc_t);
         log(&format!(
-            "FG: {src} frame {} tid={} render {rw}x{rh} jitter=({:.3},{:.3}) mvScale=({:.3},{:.3}) reset={reset} \
+            "FG: upscaler hook frame {} tid={} render {rw}x{rh} jitter=({:.3},{:.3}) mvScale=({:.3},{:.3}) reset={reset} \
              depth img={:#x} fmt={} {}x{} layout={} usage={:#x} | mv img={:#x} fmt={} {}x{} layout={} usage={:#x} | cam({}) pos=({:.2},{:.2},{:.2}) fov={:.3} aspect={:.3} near={} far={} -> consts={rc_c} tags={rc_t}",
             fr.n, current_tid(), inp.jitter[0], inp.jitter[1], inp.mvs[0], inp.mvs[1],
             d.native, d.native_format, d.width, d.height, d.state, d.usage,

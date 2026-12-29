@@ -37,7 +37,7 @@ ENSXEFG_API void ensx_destroy(EnsxBridge*);
 // Unterstuetzt: RGBA8, BGRA8, RGB10A2 (HDR10), RGBA16F, RG16F, R32F.
 // Tiefe als R32F anlegen und im Spiel per Compute-Shader hineinschreiben.
 ENSXEFG_API int  ensx_create_image(EnsxBridge*, uint32_t width, uint32_t height,
-                                   VkFormat, int allow_storage, EnsxImage* out);
+                                   VkFormat, EnsxImage* out);
 // Vorher muss die GPU mit dem Bild fertig sein (auf beiden APIs).
 ENSXEFG_API void ensx_destroy_image(EnsxBridge*, EnsxImage*);
 

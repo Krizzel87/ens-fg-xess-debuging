@@ -242,7 +242,7 @@ static HISTORY: Mutex<Option<History>> = Mutex::new(None);
 const WHY: [&str; 5] = ["no upscaler inputs", "no camera", "depth image not tracked", "motion-vector image not tracked", "waiting for the image layouts"];
 static MISSED: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
-fn missed(why: usize) -> Option<()> {
+fn missed<T>(why: usize) -> Option<T> {
     let n = MISSED[why].fetch_add(1, Relaxed) + 1;
     if n == 1 || n % 1800 == 0 {
         crate::log(&format!("XeFG: no depth / motion data: {} (#{n})", WHY[why]));
@@ -253,20 +253,16 @@ fn missed(why: usize) -> Option<()> {
 fn frame_data(out: &mut Frame) -> Option<()> {
     let Some(inp) = crate::fg::xefg_take_inputs() else {
         // no input with a camera
-        missed(0)?;
-        return None;
+        return missed(0);
     };
     let Some(cam) = inp.cam else {
-        missed(1)?;
-        return None;
+        return missed(1);
     };
     let Some((depth_format, dw, dh, du)) = crate::fg::xefg_image(inp.depth.img) else {
-        missed(2)?;
-        return None;
+        return missed(2);
     };
     let Some((motion_format, mw, mh, mu)) = crate::fg::xefg_image(inp.mv.img) else {
-        missed(3)?;
-        return None;
+        return missed(3);
     };
     static USAGE: AtomicBool = AtomicBool::new(false);
     if (du & mu & 1) == 0 && !USAGE.swap(true, Relaxed) {
@@ -274,8 +270,7 @@ fn frame_data(out: &mut Frame) -> Option<()> {
     }
     let (depth_layout, motion_layout) = (layout_of(inp.depth.img), layout_of(inp.mv.img));
     let (Some(depth_layout), Some(motion_layout)) = (depth_layout, motion_layout) else {
-        missed(4)?;
-        return None;
+        return missed(4);
     };
     let render = [inp.rw.min(dw).min(mw), inp.rh.min(dh).min(mh)];
 
