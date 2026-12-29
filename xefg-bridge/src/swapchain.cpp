@@ -444,14 +444,17 @@ HWND make_child(HWND game) {
     return h;
 }
 
-// The output ends, once nobody uses its XeSS FG any more: the game's other threads may still be in
-// h_submit with it. The caller has made the GPU idle.
+// The output ends, its XeSS FG last and on this thread: another thread of the game may still be in it
+// for a moment (h_submit, or pace() at the end of h_present), and must not be the one to end it. The
+// caller has made the GPU idle.
 void drop_presenter() {
     State& s = S();
+    if (!s.presenter) return;
     set_current(nullptr);
-    const std::weak_ptr<ensx::Xefg> fg = s.presenter->fg;
-    s.presenter.reset();
-    for (int i = 0; i < 200 && !fg.expired(); ++i) Sleep(1);
+    const std::unique_ptr<Presenter> p = std::move(s.presenter);
+    p->chain.Reset();
+    for (int i = 0; i < 200 && p->fg.use_count() > 1; ++i) Sleep(1);
+    if (p->fg.use_count() > 1) logf("XeSS FG is still in use after 200 ms");
 }
 
 // DXGI-Swapchain anlegen oder an die neue Groesse anpassen. Mit XeFG ist es dessen Proxy.
@@ -534,8 +537,7 @@ void leave_window() {
     VkResult ignored = VK_SUCCESS;
     last_present_failed(ignored);
     if (s.presenter->fg) s.presenter->fg->disable();
-    set_current(nullptr);
-    s.presenter.reset();
+    drop_presenter();
     for (auto& [h, sw] : s.swaps) sw->retired = true;
     g_state = s.fgFailed ? -1 : 0;
 }
@@ -621,8 +623,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroySurface(VkInstance i, VkSurfaceKHR surface, 
         if (it != s.surfaces.end()) {
             if (s.presenter && s.presenter->hwnd == it->second) {
                 wait_presenter_idle();
-                set_current(nullptr);
-                s.presenter.reset();
+                drop_presenter();
                 g_state = s.fgFailed ? -1 : 0;
             }
             s.surfaces.erase(it);
@@ -1227,8 +1228,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
                 wait_presenter_idle();
                 for (auto& [h, sw] : s.swaps) free_swap(*sw);
                 s.swaps.clear();
-                set_current(nullptr);
-                s.presenter.reset();
+                drop_presenter();
                 g_state = 0;
                 ensx_destroy_fence(s.bridge, &s.toD3d);
                 ensx_destroy(s.bridge);
