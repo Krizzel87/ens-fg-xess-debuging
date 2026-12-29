@@ -106,7 +106,7 @@ pub fn tick() {
         return;
     }
     if phase == HANDED {
-        if fg::effective_backend() != fg::XESS {
+        if fg::effective_backend() != fg::Backend::Xess {
             // nothing is being tried; `check` starts again when XeSS FG comes back
             if MARKED.load(Relaxed) {
                 if let Ok(mut c) = CHECK.lock() {
@@ -124,7 +124,7 @@ pub fn tick() {
         }
     }
     match phase {
-        IDLE if fg::effective_backend() == fg::XESS && possible() => {
+        IDLE if fg::effective_backend() == fg::Backend::Xess && possible() => {
             if PHASE.compare_exchange(IDLE, LOADING, SeqCst, SeqCst).is_ok() {
                 SINCE.store(ms_since_start() as u32, SeqCst);
                 mark(true);
@@ -282,7 +282,7 @@ const DESC: [&[u8]; 5] = [
 
 /// The menu row, or None where it must not appear: only with XeSS FG selected on a GeForce RTX.
 pub fn toggle() -> Option<Toggle> {
-    if fg::effective_backend() != fg::XESS || !possible() {
+    if fg::effective_backend() != fg::Backend::Xess || !possible() {
         return None;
     }
     let phase = PHASE.load(Relaxed);

@@ -4,6 +4,7 @@
 //! choice in the graphics menu gives the window back to Vulkan; both ways without a restart.
 //! `xess=0` in ens-fg.ini leaves the bridge out.
 
+use crate::fg::Backend;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -191,7 +192,7 @@ pub fn available() -> bool {
         && match PROBE.load(Relaxed) {
             YES => true,
             // still selected from the last session: tried right away, without asking first
-            NOT_ASKED => crate::fg::requested_backend() == crate::fg::XESS,
+            NOT_ASKED => crate::fg::requested_backend() == Backend::Xess,
             _ => false,
         }
 }
@@ -373,7 +374,7 @@ unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Fra
         crate::fg::fsr::note_present_queue(queue); // for a switch to FSR FG
         crate::fg::xefg_set_swap_size(swap_w, swap_h);
         crate::fg::xefg_begin_frame();
-        let on = crate::fg::effective_backend() == crate::fg::XESS;
+        let on = crate::fg::effective_backend() == Backend::Xess;
         // the menu row belongs to XeSS FG; without it the game's own limit counts, as elsewhere
         let images = if on && FILLED.load(Relaxed) { crate::fg::xess_mult() } else { 1 };
         set_limit(shown_limit(if on { crate::fg::xess_limit() } else { 0 }, crate::fg::reflex::game_limit(), images));

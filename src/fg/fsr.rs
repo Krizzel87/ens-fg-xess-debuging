@@ -120,7 +120,7 @@ struct FuncsQuery {
     f: Funcs,
 }
 #[repr(C)]
-struct Backend {
+struct FfxBackend {
     h: Header,
     dev: usize,
     pd: usize,
@@ -626,14 +626,14 @@ pub fn chain_handle() -> u64 {
 pub fn owns(sc: u64) -> bool {
     sc != 0 && CHAIN_HANDLE.load(Relaxed) == sc
 }
-/// Should the game's swap-chain be a FidelityFX one? (`backend` = effective requested backend)
-pub fn want_chain(backend: u32) -> bool {
+/// Should the game's swap-chain be a FidelityFX one? (`backend` = the effective one)
+pub fn want_chain(backend: Backend) -> bool {
     if failed() {
         return false;
     }
     match backend {
-        2 => can_make_chain(),
-        1 => false,
+        Backend::Fsr => can_make_chain(),
+        Backend::Dlss => false,
         // off: keep whatever exists, unless the mod has given up (then the game gets its own
         // Reflex back, which cannot work on this swap-chain)
         _ => active() && !super::GAVE_UP.load(Relaxed),
@@ -1039,7 +1039,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     // game's first UI pass; same format as the swap-chain either way
     let hudless = !super::hud::disabled() && (fmt == 64 || (cs == 0 && surface_format(fmt) != 0));
     let hud = Hudless { h: hdr(T_FG_HUDLESS, std::ptr::null()), format: surface_format(fmt) };
-    let backend = Backend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: s.gdpa };
+    let backend = FfxBackend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: s.gdpa };
     let fver = Version { h: hdr(T_FG_VERSION, &backend.h), version: FG_VERSION };
     let mut fdesc = FgCreate {
         h: hdr(T_FG_CREATE, &fver.h),

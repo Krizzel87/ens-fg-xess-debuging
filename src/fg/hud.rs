@@ -553,7 +553,7 @@ unsafe extern "system" fn w_dispatch(cmd: usize, x: u32, y: u32, z: u32) {
     if pending_has(cmd) {
         let p = pending_take(cmd);
         let (w, h) = (SWAP_W.load(Relaxed), SWAP_H.load(Relaxed));
-        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() && super::effective_backend() != 0 {
+        if z == 1 && w > 0 && x == w.div_ceil(8) && y == h.div_ceil(8) && !disabled() && effective_backend() != Backend::Off {
             if let Some(p) = p {
                 if catch_unwind(AssertUnwindSafe(|| replay(&p, x, y))).is_err() {
                     disable("panic in replay (caught)");
@@ -1255,7 +1255,7 @@ unsafe extern "system" fn w_destroy_fb(dev: usize, fb: u64, alloc: *const c_void
 /// Only while it can matter: SDR swap-chain, HUD separation on, frame generation selected, and
 /// not yet copied this frame.
 fn sdr_armed() -> bool {
-    SDR.load(Relaxed) && !disabled() && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && super::effective_backend() != 0
+    SDR.load(Relaxed) && !disabled() && SDR_DONE.load(Relaxed) != FRAME_NO.load(Relaxed) && effective_backend() != Backend::Off
 }
 
 /// VkRenderPassBeginInfo: pNext @8, renderPass @0x10, framebuffer @0x18; pNext may carry

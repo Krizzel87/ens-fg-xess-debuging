@@ -14,7 +14,7 @@
 //! Every hook calls the original first or last and returns its result; our part runs inside
 //! catch_unwind and reads game memory only through safe_read.
 use super::*;
-use crate::fg::{camera, diag::Miss};
+use crate::fg::{camera, diag::Miss, Backend};
 use crate::layout::Layout;
 use crate::patch::{self, Hook};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -393,33 +393,33 @@ pub(crate) fn draw_list(l: usize, above: usize, entries: &[(u32, &'static [u8])]
 /// "DLSS FG Unlocker (Experimental)" switch.
 fn draw_fg_rows(aa: usize) {
     let (dlss, fsr) = (fg::dlss_available(), fg::fsr_available());
-    let mut entries: Vec<(u32, &'static [u8])> = vec![(0, b"Off")];
+    let mut entries: Vec<(u32, &'static [u8])> = vec![(Backend::Off as u32, b"Off")];
     if dlss {
-        entries.push((1, b"DLSS FG"));
+        entries.push((Backend::Dlss as u32, b"DLSS FG"));
     }
     if fsr {
-        entries.push((2, b"FSR FG"));
+        entries.push((Backend::Fsr as u32, b"FSR FG"));
     }
     crate::xefg::want_probe();
     let xess = fg::xess_available();
     if xess {
-        entries.push((3, b"XeSS FG"));
+        entries.push((Backend::Xess as u32, b"XeSS FG"));
     }
     let unlocker = crate::mfg::toggle();
     let desc = fg_desc(dlss, fsr, xess, unlocker.is_some());
     let cur = fg::effective_backend();
-    if let Some(v) = draw_list(leaked_list(&FG_LIST), aa, &entries, b"Frame Generation", desc, dlss || fsr || xess, cur) {
-        if v != cur {
-            log(&format!("MENU: Frame Generation -> {}", fg::BACKEND_NAMES[v.min(fg::XESS) as usize]));
+    if let Some(v) = draw_list(leaked_list(&FG_LIST), aa, &entries, b"Frame Generation", desc, dlss || fsr || xess, cur as u32) {
+        if let Some(v) = Backend::from_number(v).filter(|v| *v != cur) {
+            log(&format!("MENU: Frame Generation -> {}", v.name()));
             fg::request_backend(v);
         }
     }
     if MENU_LOGGED.fetch_add(1, Relaxed) == 0 {
-        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, XeSS FG={xess}, current {cur})", fg::max_mult()));
+        log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, XeSS FG={xess}, current {})", fg::max_mult(), cur as u32));
     }
     let max = match fg::effective_backend() {
-        1 => fg::max_mult(),
-        fg::XESS => fg::xess_max_mult(),
+        Backend::Dlss => fg::max_mult(),
+        Backend::Xess => fg::xess_max_mult(),
         _ => 0,
     };
     if max > 0 {
@@ -433,7 +433,7 @@ fn draw_fg_rows(aa: usize) {
             }
         }
     }
-    if fg::effective_backend() == fg::XESS {
+    if fg::effective_backend() == Backend::Xess {
         let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS"), (180, b"180 FPS"), (240, b"240 FPS"), (360, b"360 FPS")];
         let cur = fg::xess_limit();
         if !limits.iter().any(|(v, _)| *v == cur) {

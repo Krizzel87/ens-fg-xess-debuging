@@ -57,7 +57,7 @@ fn native() -> bool {
 
 /// Streamline drives Reflex now (the mod sleeps and sends markers).
 pub fn mod_drives() -> bool {
-    !native() || (cfg().reflex && (matches!(effective_backend(), 1 | 2) || fsr::active()))
+    !native() || (cfg().reflex && (matches!(effective_backend(), Backend::Dlss | Backend::Fsr) || fsr::active()))
 }
 
 /// The sleep mode belongs to one swap-chain, and Streamline does not carry it over to a new one.
