@@ -9,6 +9,7 @@
 //! Then the bridge gets the module, and it takes effect with the next XeSS FG swap-chain.
 //! Whatever goes wrong leaves XeSS FG at Intel's 2x; a crash switches it off for the next start.
 use super::*;
+use crate::fg::xefg;
 use crate::gpu::Family;
 use crate::mfg::Toggle;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};

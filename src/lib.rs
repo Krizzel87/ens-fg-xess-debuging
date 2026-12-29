@@ -48,7 +48,6 @@ mod layout;
 mod metering;
 mod mfg;
 mod patch;
-mod xefg;
 mod xess_unlock;
 
 type HMODULE = *mut c_void;
@@ -1085,7 +1084,7 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
     if r == 0 {
         let _ = catch_unwind(arm_guard_clear);
         let dev = safe_read_u64(out as usize).unwrap_or(0) as usize;
-        let _ = catch_unwind(|| xefg::device_created(pd, dev));
+        let _ = catch_unwind(|| fg::xefg::device_created(pd, dev));
     }
     r
 }

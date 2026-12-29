@@ -28,6 +28,7 @@ pub mod realsc;
 pub(crate) mod reflex;
 pub mod overlay;
 mod uikeep;
+pub mod xefg;
 #[cfg(feature = "testhooks")]
 mod testhooks;
 
@@ -704,6 +705,16 @@ fn pause_for_window(why: &str, suboptimal: bool) {
     });
 }
 
+/// The game re-creates its swap-chain: DLSS-G goes off, and stays off until the new one is settled.
+fn off_for_new_swapchain(fr: &mut Frame) {
+    if fr.cur_frames > 0 || fr.kept {
+        log("FG: swap-chain re-created -> FG off for a moment");
+        set_mode_raw(fr, 0, false);
+    }
+    fr.resume_wait = 30;
+    fr.status_wait = None;
+}
+
 /// Frames Streamline presented since the last call (once per game frame -> per frame).
 fn frames_presented(s: &Sl) -> Option<u32> {
     let (r, st) = dlssg_state(s)?;
@@ -834,11 +845,11 @@ impl Backend {
     }
 }
 pub fn xess_available() -> bool {
-    enabled() && crate::xefg::available()
+    enabled() && xefg::available()
 }
 /// Highest XeSS FG multiplier to offer now (4 on Intel Arc, else 2 or what the unlocker allows).
 pub fn xess_max_mult() -> u32 {
-    crate::xess_unlock::limit(crate::xefg::max_interpolated() + 1)
+    crate::xess_unlock::limit(xefg::max_interpolated() + 1)
 }
 /// The multiplier wanted, at most what the GPU can do; shares fg_mode with DLSS FG.
 pub fn xess_mult() -> u32 {
@@ -912,7 +923,7 @@ fn hotkeys() {
     // back to the last one used, else whatever this GPU can do (DLSS first)
     let last = Backend::from_number(LAST_BACKEND.load(Relaxed)).filter(|b| *b != Backend::Off).unwrap_or(cfg().start_backend);
     // XeSS FG chosen, but switched off before its first swap-chain: nobody has asked yet if it works
-    let untried = |b: Backend| b == Backend::Xess && last == Backend::Xess && enabled() && crate::xefg::untried();
+    let untried = |b: Backend| b == Backend::Xess && last == Backend::Xess && enabled() && xefg::untried();
     match [last, Backend::Dlss, Backend::Fsr, Backend::Xess].into_iter().find(|b| b.available() || untried(*b)) {
         None => log("FG: hotkey ignored: no frame generation available on this graphics card / session"),
         Some(Backend::Dlss) if crate::game::game_vsync() == Some(true) => {
@@ -943,7 +954,7 @@ fn test_cycle() {
     }
     let n = N.fetch_add(1, Relaxed) + 1;
     if n % every == 0 {
-        crate::xefg::want_probe();
+        xefg::want_probe();
         let b = ORDER[(n / every - 1) as usize % ORDER.len()];
         log(&format!("TEST: {} -> {} (frame {n}, offered: {})", effective_backend().name(), b.name(), b == Off || b.available()));
         REQUESTED_BACKEND.store(b as u32, SeqCst);
@@ -1112,23 +1123,7 @@ fn pre_present() {
             return;
         }
         begin_render_markers(fr, s);
-        // the upscaler runs on this thread before this present, so everything queued belongs to
-        // this frame: its first (main) view is used and the rest dropped. Consuming only one per
-        // present let a single extra entry put every later frame one frame behind for good
-        // (previous frame's camera with this frame's depth / motion vectors).
-        let queued = QUEUE.lock().ok().and_then(|mut q| {
-            let first = q.pop_front();
-            if !q.is_empty() {
-                static EXTRA: AtomicU32 = AtomicU32::new(0);
-                let n = EXTRA.fetch_add(1, Relaxed);
-                if n < 5 || n % 1000 == 0 {
-                    log(&format!("FG: {} more upscaler input(s) this frame ignored (only the first is used; #{})", q.len(), n + 1));
-                }
-                q.clear();
-            }
-            first
-        });
-        if let Some(inp) = queued {
+        if let Some(inp) = take_inputs() {
             if fsr::active() {
                 fsr_stash(fr, &inp);
             } else if s.dlssg_set.is_some() {
@@ -1251,11 +1246,17 @@ fn pre_present() {
     }
 }
 
-fn post_present() {
+/// After every present, whichever swap-chain showed the frame, and after its hud-less image was
+/// used (`hud::on_present` begins the next frame).
+fn end_present() {
     let _ = catch_unwind(diag::list_mods_later);
     hud::on_present();
     // are our game hooks still reached? (another mod may hook the same calls later)
     let _ = catch_unwind(crate::patch::watch);
+}
+
+fn post_present() {
+    end_present();
     with_frame(|fr, s| {
         marker(fr, s, PCL_PRESENT_END);
         fr.n += 1;
@@ -1381,106 +1382,9 @@ fn overlay_hotkey() {
     }
 }
 
-// ------------------------------------------------------------------ for XeSS FG (xefg.rs)
-// The bridge owns the swap-chain, so the wrappers that normally do the following
-// (vkCreateSwapchainKHR, vkGetSwapchainImagesKHR, vkQueuePresentKHR) are not reached.
-
-/// The bridge made a swap-chain: what the HUD separation needs to know.
-pub(crate) fn xefg_swapchain(w: u32, h: u32, fmt: u32, colour_space: u32, images: &[u64]) {
-    SWAP.set_format(fmt, colour_space);
-    SWAP.set_size(w, h);
-    SWAP.has_dst.store(true, SeqCst); // the bridge adds TRANSFER_DST
-    hud::note_backbuffers(images);
-}
-
-/// The hud-less image of the frame being presented: (image, VkFormat, VkImageLayout).
-pub(crate) fn xefg_hudless() -> Option<(u64, u32, u32)> {
-    hud::current().filter(|_| !hud::disabled()).map(|h| (h.image, h.fmt, h.layout))
-}
-
-/// Once per present. `shown` = images the one before put on the screen, for the FPS overlay.
-pub(crate) fn xefg_end_frame(shown: u32) {
-    if overlay::visible() {
-        overlay::on_frame(Some(shown));
-    }
-    let _ = catch_unwind(diag::list_mods_later);
-    hud::on_present();
-    let _ = catch_unwind(crate::patch::watch);
-}
-
-/// What `pre_present` does besides frame generation, for a frame shown by the bridge.
-pub(crate) fn xefg_begin_frame() {
-    with_frame(|fr, s| {
-        if !fr.caps_done {
-            fr.caps_done = true;
-            query_caps(s);
-            CAPS_EARLY.store(true, SeqCst);
-        }
-    });
-    hotkeys();
-}
-
-/// The bridge asks for each new swap-chain: through XeSS FG?
-/// 0 = no, else with this many generated images per frame (at most what the GPU can do).
-pub(crate) fn xefg_wanted() -> i32 {
-    if wanted_output() == Output::XeFG { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }
-}
-
-/// ... and at each acquire while it has the window: does the game have to make a new one?
-pub(crate) fn xefg_leave() -> bool {
-    switch_wanted() || crate::xess_unlock::rebuild_wanted()
-}
-
-/// XeSS FG takes over: DLSS-G and FidelityFX end. The last Vulkan swap-chain stays alive below the
-/// bridge's own child window, held back like one the game destroyed: the next Vulkan swap-chain
-/// takes the window over from it (oldSwapchain). Destroying it here once left the window unusable
-/// after HDR was switched off in between: every later create failed, frozen picture. The game is
-/// re-creating its swap-chain (`old` = the one it names); its own later destroy of that one does
-/// nothing (DEAD).
-pub(crate) fn xefg_release_window(dev: usize, old: u64, alloc: *const c_void) {
-    log_swapchain_state(&format!("backend switch towards XeSS FG: before; game's create names oldSwapchain {old:#x}"));
-    with_frame(|fr, _| {
-        if fr.cur_frames > 0 || fr.kept {
-            set_mode_raw(fr, 0, false);
-        }
-        fr.resume_wait = 30;
-        fr.status_wait = None;
-    });
-    // FidelityFX's threads submit and present until it is torn down: before the wait below
-    let old_ffx = fsr::owns(old);
-    fsr::teardown_keep_window(dev, "switch to XeSS FG");
-    gpu::wait_idle();
-    release_dlssg("switch to XeSS FG");
-    if old != 0 && !is_dead(old) {
-        dead_add(old);
-        live_remove(old);
-        if !old_ffx {
-            hold_back(Deferred { sc: old, dev, alloc: alloc as usize });
-        }
-    }
-    log_swapchain_state("backend switch towards XeSS FG: after");
-}
-
-/// This frame's upscaler inputs: the first (main) view, the rest is dropped, as in `pre_present`.
-pub(crate) fn xefg_take_inputs() -> Option<Inputs> {
-    let mut q = QUEUE.lock().ok()?;
-    let first = q.pop_front();
-    q.clear();
-    first
-}
-
-/// (format, width, height, usage) of a render target the game created.
-pub(crate) fn xefg_image(img: u64) -> Option<(u32, u32, u32, u32)> {
-    image_info(img).map(|i| (i.format, i.w, i.h, i.usage))
-}
-
-/// Our replacement swap-chain bypasses w_create_swapchain: the main-view filter needs the size.
-pub(crate) fn xefg_set_swap_size(w: u32, h: u32) {
-    SWAP.set_size(w, h);
-}
-
-/// Row-major view (row vectors, positions relative to `anchor`) and reversed-Z projection.
-pub(crate) fn xefg_matrices(cam: &Cam, anchor: &[i64; 3]) -> ([f32; 16], [f32; 16]) {
+/// Row-major view (row vectors, positions relative to `anchor`) and reversed-Z projection: the form
+/// XeSS FG takes; `build_constants` has the one for Streamline.
+fn view_and_proj(cam: &Cam, anchor: &[i64; 3]) -> ([f32; 16], [f32; 16]) {
     const K: f64 = 1.0 / 4294967296.0;
     let p: Vec<f64> = (0..3).map(|i| cam.pos[i].wrapping_sub(anchor[i]) as f64 * K).collect();
     let mut t = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -1561,7 +1465,7 @@ static WATCH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static LAYOUT: [AtomicU32; 2] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
 
 fn note_barrier_image(image: u64, new_layout: u32) {
-    crate::xefg::note_layout(image, new_layout);
+    xefg::note_layout(image, new_layout);
     for i in 0..2 {
         if image != 0 && WATCH[i].load(Relaxed) == image {
             LAYOUT[i].store(new_layout, Relaxed);
@@ -1594,7 +1498,7 @@ const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
 /// Called for every function Streamline resolves for the game: returns our wrapper for the few
 /// we need (remembering Streamline's function), otherwise `r` unchanged.
 pub fn wrap(name: &str, r: Pfn) -> Pfn {
-    crate::xefg::hook(name, wrap_fg(name, r))
+    xefg::hook(name, wrap_fg(name, r))
 }
 
 fn wrap_fg(name: &str, r: Pfn) -> Pfn {
@@ -1856,7 +1760,7 @@ enum Output {
     XeFG,
 }
 fn output() -> Output {
-    if crate::xefg::owns_output() {
+    if xefg::owns_output() {
         Output::XeFG
     } else if fsr::active() {
         Output::FidelityFX
@@ -1870,7 +1774,7 @@ fn wanted_output() -> Output {
         // one switch when MFG-Unlocker is loaded, instead of one now and one then
         Backend::Xess if crate::xess_unlock::loading() => output(),
         Backend::Xess => Output::XeFG,
-        Backend::Off if crate::xefg::owns_output() => Output::XeFG,
+        Backend::Off if xefg::owns_output() => Output::XeFG,
         b if fsr::want_chain(b) => Output::FidelityFX,
         _ => Output::Streamline,
     }
@@ -2211,7 +2115,7 @@ unsafe extern "system" fn w_destroy_image(dev: usize, img: u64, alloc: *const c_
         for i in 0..2 {
             let _ = WATCH[i].compare_exchange(img, 0, Relaxed, Relaxed);
         }
-        crate::xefg::forget_image(img);
+        xefg::forget_image(img);
     });
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
     // SAFETY: Streamline's vkDestroyImage, original arguments.
@@ -2231,7 +2135,7 @@ const BARRIER_2: BarrierAt = BarrierAt { old: 0x30, image: 0x40, size: 0x60 };
 
 /// Does anybody follow image layouts now? Asked before anything of the game's is read.
 fn barriers_wanted() -> bool {
-    (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) != 0 || overlay::visible() || crate::xefg::tracking()
+    (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) != 0 || overlay::visible() || xefg::tracking()
 }
 /// The game's `n` image barriers at `p`, just before they are recorded.
 fn scan_barriers(cmd: usize, p: usize, n: u32, at: &BarrierAt) {
@@ -2290,14 +2194,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     let _ = catch_unwind(|| realsc::note_game_surface(safe_read_u64(ci as usize + 0x18).unwrap_or(0)));
     // DLSS-G guide: frame generation must be off while the swap-chain is re-created
     let _ = catch_unwind(|| {
-        with_frame(|fr, _| {
-            if fr.cur_frames > 0 || fr.kept {
-                log("FG: swap-chain re-created -> FG off for a moment");
-                set_mode_raw(fr, 0, false);
-            }
-            fr.resume_wait = 30;
-            fr.status_wait = None;
-        })
+        with_frame(|fr, _| off_for_new_swapchain(fr))
     });
     let _ = catch_unwind(diag::new_swapchain);
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
@@ -2638,7 +2535,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
 /// Called by hud.rs right after the replayed composite: tag hud-less (ours) + the game's UI.
 /// hud-less (+ UI image, 0 = none: SDR has no separate UI image) for this frame.
 fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u64, w: u32, h: u32) {
-    if fsr::active() || crate::xefg::owns_output() {
+    if fsr::active() || xefg::owns_output() {
         return; // FidelityFX / XeFG take the hud-less image at present, Streamline is idle
     }
     uikeep::note_hud(hudless.view, hudless.layout, ui_view, w, h);
@@ -2760,6 +2657,23 @@ pub fn push_inputs(i: Inputs) {
             q.pop_front();
         }
     }
+}
+/// The inputs of the frame being presented. The upscaler runs on this thread before the present, so
+/// everything queued belongs to this frame: its first (main) view is used and the rest dropped.
+/// Consuming only one per present let a single extra entry put every later frame one frame behind
+/// for good (previous frame's camera with this frame's depth / motion vectors).
+fn take_inputs() -> Option<Inputs> {
+    let mut q = QUEUE.lock().ok()?;
+    let first = q.pop_front();
+    if !q.is_empty() {
+        static EXTRA: AtomicU32 = AtomicU32::new(0);
+        let n = EXTRA.fetch_add(1, Relaxed);
+        if n < 5 || n % 1000 == 0 {
+            log(&format!("FG: {} more upscaler input(s) this frame ignored (only the first is used; #{})", q.len(), n + 1));
+        }
+        q.clear();
+    }
+    first
 }
 /// The game destroyed this image or view: queued inputs that use it are dropped, so a stale
 /// handle never reaches Streamline, FidelityFX or a descriptor write.
@@ -3010,7 +2924,7 @@ mod tests {
         // relative to the anchor, in metres: in front of both
         let point = [5.0, 0.5, 11.0, 1.0];
         let clip = |c: &Cam| {
-            let (view, proj) = xefg_matrices(c, &anchor);
+            let (view, proj) = view_and_proj(c, &anchor);
             through(&through(&point, &view), &proj)
         };
         let (now, before) = (clip(&cur), clip(&prev));

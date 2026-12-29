@@ -4,11 +4,8 @@
 //! choice in the graphics menu gives the window back to Vulkan; both ways without a restart.
 //! `xess=0` in ens-fg.ini leaves the bridge out.
 
-use crate::fg::Backend;
-use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Mutex;
-use std::sync::OnceLock;
+use super::*;
+use std::ffi::CString;
 
 /// EnsxInit (ensxefg_bridge.h)
 #[repr(C)]
@@ -21,7 +18,7 @@ struct BridgeInit {
     gipa: unsafe extern "system" fn(usize, *const c_char) -> crate::Pfn,
     log: unsafe extern "C" fn(*const c_char),
     acquire_queue: usize,
-    frame: unsafe extern "C" fn(usize, u32, u32, *mut Frame) -> i32,
+    frame: unsafe extern "C" fn(usize, u32, u32, *mut FrameData) -> i32,
     swapchain: unsafe extern "C" fn(u32, u32, u32, u32, *const u64, u32),
     wanted: unsafe extern "C" fn() -> i32,
     release: unsafe extern "C" fn(usize, u64, *const c_void),
@@ -30,7 +27,7 @@ struct BridgeInit {
 
 /// EnsxFrame (ensxefg_bridge.h)
 #[repr(C)]
-struct Frame {
+struct FrameData {
     depth: u64,
     motion: u64,
     depth_format: u32,
@@ -75,21 +72,21 @@ fn load() -> Option<&'static Bridge> {
     BRIDGE
         .get_or_init(|| {
             if !installed() {
-                crate::log("XeFG: not offered (xess=0 in ens-fg.ini, or ensxefg_bridge.dll is missing)");
+                log("XeFG: not offered (xess=0 in ens-fg.ini, or ensxefg_bridge.dll is missing)");
                 return None;
             }
-            let dll = crate::dirs().1.join("ensxefg_bridge.dll");
+            let dll = dirs().1.join("ensxefg_bridge.dll");
             // SAFETY: NUL-terminated path.
             let m = unsafe { crate::LoadLibraryW(crate::wide(&dll).as_ptr()) };
             if m.is_null() {
-                crate::log("XeFG: ensxefg_bridge.dll does not load");
+                log("XeFG: ensxefg_bridge.dll does not load");
                 return None;
             }
             let get = |name: &CStr| {
                 // SAFETY: valid module, NUL-terminated name.
                 let f = unsafe { crate::GetProcAddress(m, name.as_ptr() as *const u8) } as usize;
                 if f == 0 {
-                    crate::log(&format!("XeFG: {name:?} is missing in ensxefg_bridge.dll (take it and vulkan-1.dll from the same build)"));
+                    log(&format!("XeFG: {name:?} is missing in ensxefg_bridge.dll (take it and vulkan-1.dll from the same build)"));
                 }
                 (f != 0).then_some(f)
             };
@@ -192,7 +189,7 @@ pub fn available() -> bool {
         && match PROBE.load(Relaxed) {
             YES => true,
             // still selected from the last session: tried right away, without asking first
-            NOT_ASKED => crate::fg::requested_backend() == Backend::Xess,
+            NOT_ASKED => requested_backend() == Backend::Xess,
             _ => false,
         }
 }
@@ -207,7 +204,7 @@ pub fn untried() -> bool {
 pub fn want_probe() {
     if READY.load(Relaxed) && state() == 0 && !available() && PROBE.compare_exchange(NOT_ASKED, RUNNING, Relaxed, Relaxed).is_ok() {
         let ok = std::thread::Builder::new().name("ens-xefg-probe".into()).spawn(|| {
-            let ok = std::panic::catch_unwind(probe).unwrap_or(false);
+            let ok = catch_unwind(probe).unwrap_or(false);
             PROBE.store(if ok { YES } else { NO }, Relaxed);
         });
         if ok.is_err() {
@@ -268,7 +265,7 @@ fn layout_of(img: u64) -> Option<u32> {
 // ---------------------------------------------- per frame
 struct History {
     anchor: [i64; 3],
-    cam: crate::fg::Cam,
+    cam: Cam,
     render: [u32; 2],
 }
 static HISTORY: Mutex<Option<History>> = Mutex::new(None);
@@ -280,28 +277,33 @@ static MISSED: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 fn missed<T>(why: usize) -> Option<T> {
     let n = MISSED[why].fetch_add(1, Relaxed) + 1;
     if n == 1 || n % 1800 == 0 {
-        crate::log(&format!("XeFG: no depth / motion data: {} (#{n})", WHY[why]));
+        log(&format!("XeFG: no depth / motion data: {} (#{n})", WHY[why]));
     }
     None
 }
 
-fn frame_data(out: &mut Frame) -> Option<()> {
-    let Some(inp) = crate::fg::xefg_take_inputs() else {
+/// (format, width, height, usage) of a render target the game created.
+fn input_image(img: u64) -> Option<(u32, u32, u32, u32)> {
+    image_info(img).map(|i| (i.format, i.w, i.h, i.usage))
+}
+
+fn frame_data(out: &mut FrameData) -> Option<()> {
+    let Some(inp) = take_inputs() else {
         // no input with a camera
         return missed(0);
     };
     let Some(cam) = inp.cam else {
         return missed(1);
     };
-    let Some((depth_format, dw, dh, du)) = crate::fg::xefg_image(inp.depth.img) else {
+    let Some((depth_format, dw, dh, du)) = input_image(inp.depth.img) else {
         return missed(2);
     };
-    let Some((motion_format, mw, mh, mu)) = crate::fg::xefg_image(inp.mv.img) else {
+    let Some((motion_format, mw, mh, mu)) = input_image(inp.mv.img) else {
         return missed(3);
     };
     static USAGE: AtomicBool = AtomicBool::new(false);
     if (du & mu & 1) == 0 && !USAGE.swap(true, Relaxed) {
-        crate::log(&format!("XeFG: depth / motion vectors without TRANSFER_SRC (usage {du:#x} / {mu:#x})"));
+        log(&format!("XeFG: depth / motion vectors without TRANSFER_SRC (usage {du:#x} / {mu:#x})"));
     }
     let (depth_layout, motion_layout) = (layout_of(inp.depth.img), layout_of(inp.mv.img));
     let (Some(depth_layout), Some(motion_layout)) = (depth_layout, motion_layout) else {
@@ -315,7 +317,7 @@ fn frame_data(out: &mut Frame) -> Option<()> {
     if let Some(h) = history.as_ref() {
         // the anchor keeps the view matrix small; a new one 2 km away counts as a cut
         let far = (0..3).any(|i| (cam.pos[i].wrapping_sub(h.anchor[i]) >> 32).unsigned_abs() > 2000);
-        reset |= far || h.render != render || crate::fg::camera::is_cut(&h.cam, &cam);
+        reset |= far || h.render != render || camera::is_cut(&h.cam, &cam);
         if !far {
             anchor = h.anchor;
         }
@@ -324,8 +326,8 @@ fn frame_data(out: &mut Frame) -> Option<()> {
     }
     *history = Some(History { anchor, cam, render });
 
-    let (view, proj) = crate::fg::xefg_matrices(&cam, &anchor);
-    *out = Frame {
+    let (view, proj) = view_and_proj(&cam, &anchor);
+    *out = FrameData {
         depth: inp.depth.img,
         motion: inp.mv.img,
         depth_format,
@@ -344,10 +346,10 @@ fn frame_data(out: &mut Frame) -> Option<()> {
         hudless: 0,
         hudless_format: 0,
         hudless_layout: 0,
-        interpolated: crate::fg::xess_mult() - 1,
+        interpolated: xess_mult() - 1,
     };
-    if let Some((image, format, layout)) = crate::fg::xefg_hudless() {
-        (out.hudless, out.hudless_format, out.hudless_layout) = (image, format, layout);
+    if let Some(h) = hud::current().filter(|_| !hud::disabled()) {
+        (out.hudless, out.hudless_format, out.hudless_layout) = (h.image, h.fmt, h.layout);
     }
     Some(())
 }
@@ -367,34 +369,43 @@ fn limits() {
 }
 
 /// Called by the bridge at present, on the game's present thread.
-unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
+unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut FrameData) -> i32 {
     /// the frame before had depth / motion data
     static FILLED: AtomicBool = AtomicBool::new(false);
-    std::panic::catch_unwind(|| {
-        crate::fg::fsr::note_present_queue(queue); // for a switch to FSR FG
-        crate::fg::xefg_set_swap_size(swap_w, swap_h);
-        crate::fg::xefg_begin_frame();
-        let on = crate::fg::effective_backend() == Backend::Xess;
+    catch_unwind(|| {
+        fsr::note_present_queue(queue); // for a switch to FSR FG
+        SWAP.set_size(swap_w, swap_h); // the main-view filter needs it
+        with_frame(|fr, s| {
+            if !fr.caps_done {
+                fr.caps_done = true;
+                query_caps(s);
+                CAPS_EARLY.store(true, SeqCst);
+            }
+        });
+        hotkeys();
+        let on = effective_backend() == Backend::Xess;
         // the menu row belongs to XeSS FG; without it the game's own limit counts, as elsewhere
-        let images = if on && FILLED.load(Relaxed) { crate::fg::xess_mult() } else { 1 };
-        set_limit(shown_limit(if on { crate::fg::xess_limit() } else { 0 }, crate::fg::reflex::game_limit(), images));
+        let images = if on && FILLED.load(Relaxed) { xess_mult() } else { 1 };
+        set_limit(shown_limit(if on { xess_limit() } else { 0 }, reflex::game_limit(), images));
         let filled = if on {
             // SAFETY: the bridge passes a writable EnsxFrame.
             let filled = unsafe { out.as_mut() }.is_some_and(|out| frame_data(out).is_some());
             if filled {
-                crate::xess_unlock::check(crate::fg::xess_mult(), last_shown());
+                crate::xess_unlock::check(xess_mult(), last_shown());
             }
             filled
         } else {
             // off in the menu: drop the queued inputs, start fresh when it is switched on
-            let _ = crate::fg::xefg_take_inputs();
+            let _ = take_inputs();
             if let Ok(mut h) = HISTORY.lock() {
                 *h = None;
             }
             false
         };
-        // counts the frame for the HUD-less image (after it was read above)
-        crate::fg::xefg_end_frame(last_shown());
+        if overlay::visible() {
+            overlay::on_frame(Some(last_shown()));
+        }
+        end_present(); // after the HUD-less image was read above
         FILLED.store(filled, Relaxed);
         filled as i32
     })
@@ -402,13 +413,16 @@ unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Fra
 }
 
 unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, images: *const u64, count: u32) {
-    let _ = std::panic::catch_unwind(|| {
+    let _ = catch_unwind(|| {
         if images.is_null() {
             return;
         }
         // SAFETY: the bridge passes `count` image handles, valid during the call.
         let images = unsafe { std::slice::from_raw_parts(images, count as usize) };
-        crate::fg::xefg_swapchain(w, h, format, colour_space, images);
+        SWAP.set_format(format, colour_space);
+        SWAP.set_size(w, h);
+        SWAP.has_dst.store(true, SeqCst); // the bridge adds TRANSFER_DST
+        hud::note_backbuffers(images);
         PROBE.store(YES, Relaxed);
         if let Ok(mut history) = HISTORY.lock() {
             *history = None;
@@ -416,21 +430,47 @@ unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, i
     });
 }
 
+/// The bridge asks for each new swap-chain: through XeSS FG?
+/// 0 = no, else with this many generated images per frame (at most what the GPU can do).
 unsafe extern "C" fn wanted() -> i32 {
-    std::panic::catch_unwind(crate::fg::xefg_wanted).unwrap_or(0)
+    catch_unwind(|| if wanted_output() == Output::XeFG { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }).unwrap_or(0)
 }
 
+/// XeSS FG takes over: DLSS-G and FidelityFX end. The last Vulkan swap-chain stays alive below the
+/// bridge's own child window, held back like one the game destroyed: the next Vulkan swap-chain
+/// takes the window over from it (oldSwapchain). Destroying it here once left the window unusable
+/// after HDR was switched off in between: every later create failed, frozen picture. The game is
+/// re-creating its swap-chain (`old` = the one it names); its own later destroy of that one does
+/// nothing (DEAD).
+fn release_window(dev: usize, old: u64, alloc: *const c_void) {
+    log_swapchain_state(&format!("backend switch towards XeSS FG: before; game's create names oldSwapchain {old:#x}"));
+    with_frame(|fr, _| off_for_new_swapchain(fr));
+    // FidelityFX's threads submit and present until it is torn down: before the wait below
+    let old_ffx = fsr::owns(old);
+    fsr::teardown_keep_window(dev, "switch to XeSS FG");
+    gpu::wait_idle();
+    release_dlssg("switch to XeSS FG");
+    if old != 0 && !is_dead(old) {
+        dead_add(old);
+        live_remove(old);
+        if !old_ffx {
+            hold_back(Deferred { sc: old, dev, alloc: alloc as usize });
+        }
+    }
+    log_swapchain_state("backend switch towards XeSS FG: after");
+}
 unsafe extern "C" fn release(dev: usize, old: u64, alloc: *const c_void) {
-    let _ = std::panic::catch_unwind(|| crate::fg::xefg_release_window(dev, old, alloc));
+    let _ = catch_unwind(|| release_window(dev, old, alloc));
 }
 
+/// ... and at each acquire while it has the window: does the game have to make a new one?
 unsafe extern "C" fn leave() -> i32 {
-    std::panic::catch_unwind(crate::fg::xefg_leave).unwrap_or(false) as i32
+    catch_unwind(|| switch_wanted() || crate::xess_unlock::rebuild_wanted()).unwrap_or(false) as i32
 }
 
 /// ensxefg_bridge.dll is there and allowed.
 pub fn installed() -> bool {
-    crate::fg::xess_allowed() && crate::dirs().1.join("ensxefg_bridge.dll").is_file()
+    xess_allowed() && dirs().1.join("ensxefg_bridge.dll").is_file()
 }
 
 /// What the game gets for the Vulkan function `name`: the bridge's replacement for the window
@@ -449,7 +489,7 @@ unsafe extern "C" fn bridge_log(line: *const c_char) {
     if !line.is_null() {
         // SAFETY: NUL-terminated string from the bridge, valid during the call.
         let s = unsafe { CStr::from_ptr(line) }.to_string_lossy();
-        crate::log(&format!("XeFG: {s}"));
+        log(&format!("XeFG: {s}"));
     }
 }
 
@@ -458,13 +498,13 @@ pub fn device_created(physical: usize, device: usize) {
     let Some(b) = load() else { return };
     let info = BridgeInit {
         size: std::mem::size_of::<BridgeInit>() as u32,
-        frame_size: std::mem::size_of::<Frame>() as u32,
+        frame_size: std::mem::size_of::<FrameData>() as u32,
         instance: crate::coexist::instance(),
         physical,
         device,
         gipa: crate::b_gipa,
         log: bridge_log,
-        acquire_queue: crate::fg::fsr::acquire_queue(),
+        acquire_queue: fsr::acquire_queue(),
         frame,
         swapchain,
         wanted,
@@ -474,7 +514,7 @@ pub fn device_created(physical: usize, device: usize) {
     // SAFETY: the struct matches EnsxInit and is copied by the bridge.
     unsafe { (b.init)(&info) };
     if state() < 0 {
-        crate::log("XeFG: ensxefg_bridge.dll and vulkan-1.dll are not from the same build -> no XeSS FG");
+        log("XeFG: ensxefg_bridge.dll and vulkan-1.dll are not from the same build -> no XeSS FG");
     } else {
         READY.store(true, Relaxed);
         crate::xess_unlock::tick(); // XeSS FG selected since the last session: load it behind the loading screen
@@ -486,11 +526,11 @@ fn probe() -> bool {
     let t = std::time::Instant::now();
     let mut out = vec![0u8; 4096];
     // SAFETY: signature of ensx_probe (probe.cpp); both buffers outlive the call.
-    let rc = unsafe { (b.probe)(crate::wide(&crate::dirs().1).as_ptr(), out.as_mut_ptr(), out.len() as i32) };
+    let rc = unsafe { (b.probe)(crate::wide(&dirs().1).as_ptr(), out.as_mut_ptr(), out.len() as i32) };
     let n = out.iter().position(|&b| b == 0).unwrap_or(out.len());
     for line in String::from_utf8_lossy(&out[..n]).lines() {
-        crate::log(&format!("XeFG: {line}"));
+        log(&format!("XeFG: {line}"));
     }
-    crate::log(&format!("XeFG: {} on this graphics card ({} ms)", if rc == 0 { "available" } else { "not available" }, t.elapsed().as_millis()));
+    log(&format!("XeFG: {} on this graphics card ({} ms)", if rc == 0 { "available" } else { "not available" }, t.elapsed().as_millis()));
     rc == 0
 }

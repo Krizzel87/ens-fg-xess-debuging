@@ -671,7 +671,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     } else {
         true
     };
-    if !fsr && !crate::xefg::installed() {
+    if !fsr && !xefg::installed() {
         return None;
     }
     let s = sys()?;
@@ -738,7 +738,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     let acquire = match (acquire, present) {
         (Some(a), _) => a,
         // one spare queue in all: FSR FG needs two, XeSS FG one
-        (None, Some(p)) if crate::xefg::installed() => {
+        (None, Some(p)) if xefg::installed() => {
             present = None;
             p
         }

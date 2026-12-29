@@ -400,7 +400,7 @@ fn draw_fg_rows(aa: usize) {
     if fsr {
         entries.push((Backend::Fsr as u32, b"FSR FG"));
     }
-    crate::xefg::want_probe();
+    fg::xefg::want_probe();
     let xess = fg::xess_available();
     if xess {
         entries.push((Backend::Xess as u32, b"XeSS FG"));
