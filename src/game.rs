@@ -317,6 +317,7 @@ const LIST_SIZE: usize = 0x1000; // game struct is 0xc48 bytes; extra room is ha
 static FG_LIST: OnceLock<usize> = OnceLock::new();
 static MODE_LIST: OnceLock<usize> = OnceLock::new();
 static UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
+static XESS_UNLOCK_LIST: OnceLock<usize> = OnceLock::new();
 static LIMIT_LIST: OnceLock<usize> = OnceLock::new();
 static MENU_LOGGED: AtomicU32 = AtomicU32::new(0);
 
@@ -419,11 +420,15 @@ fn draw_fg_rows(aa: usize) {
     if MENU_LOGGED.fetch_add(1, Relaxed) == 0 {
         log(&format!("MENU: Frame Generation row drawn (DLSS FG={dlss} up to {}x, FSR FG={fsr}, XeSS FG={xess}, current {cur})", fg::max_mult()));
     }
-    if fg::effective_backend() == 1 {
+    let max = match fg::effective_backend() {
+        1 => fg::max_mult(),
+        fg::XESS => fg::xess_max_mult(),
+        _ => 0,
+    };
+    if max > 0 {
         const NAMES: [&[u8]; 5] = [b"2x", b"3x", b"4x", b"5x", b"6x"];
-        let max = fg::max_mult().clamp(2, 6);
-        let modes: Vec<(u32, &'static [u8])> = (2..=max).map(|m| (m, NAMES[m as usize - 2])).collect();
-        let cur = fg::dlss_mult().min(max);
+        let modes: Vec<(u32, &'static [u8])> = (2..=max.clamp(2, 6)).map(|m| (m, NAMES[m as usize - 2])).collect();
+        let cur = fg::dlss_mult().min(max).max(2);
         if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", MODE_DESC, true, cur) {
             if v != cur {
                 log(&format!("MENU: Frame Generation Mode -> {v}x"));
@@ -432,15 +437,6 @@ fn draw_fg_rows(aa: usize) {
         }
     }
     if fg::effective_backend() == fg::XESS {
-        const NAMES: [&[u8]; 3] = [b"2x", b"3x", b"4x"];
-        let modes: Vec<(u32, &'static [u8])> = (2..=fg::xess_max_mult()).map(|m| (m, NAMES[m as usize - 2])).collect();
-        let cur = fg::xess_mult();
-        if let Some(v) = draw_list(leaked_list(&MODE_LIST), aa, &modes, b"Frame Generation Mode", MODE_DESC, true, cur) {
-            if v != cur {
-                log(&format!("MENU: Frame Generation Mode -> {v}x"));
-                fg::request_mult(v);
-            }
-        }
         let mut limits: Vec<(u32, &'static [u8])> = vec![(0, b"Off"), (40, b"40 FPS"), (60, b"60 FPS"), (72, b"72 FPS"), (90, b"90 FPS"), (110, b"110 FPS"), (120, b"120 FPS"), (144, b"144 FPS"), (165, b"165 FPS")];
         let cur = fg::xess_limit();
         if !limits.iter().any(|(v, _)| *v == cur) {
@@ -453,13 +449,18 @@ fn draw_fg_rows(aa: usize) {
             }
         }
     }
-    // RTX 20 / 30 / 40 only: offer what MFG-Unlocker makes possible
-    if let Some(u) = unlocker {
-        let cur = u.on as u32;
-        if let Some(v) = draw_list(leaked_list(&UNLOCK_LIST), aa, &[(0, b"Off"), (1, b"On")], b"DLSS FG Unlocker (Experimental)", u.desc, u.usable, cur) {
-            if v != cur && u.usable {
-                crate::mfg::set_toggle(v == 1);
-            }
+    // what MFG-Unlocker makes possible: 3x - 6x XeSS FG on any RTX, DLSS FG on RTX 20 / 30 / 40
+    draw_switch(&XESS_UNLOCK_LIST, aa, b"XeSS FG Unlocker (Experimental)", crate::xess_unlock::toggle(), crate::xess_unlock::set_toggle);
+    draw_switch(&UNLOCK_LIST, aa, b"DLSS FG Unlocker (Experimental)", unlocker, crate::mfg::set_toggle);
+}
+
+/// An Off / On row (None: no row).
+fn draw_switch(list: &OnceLock<usize>, aa: usize, label: &'static [u8], row: Option<crate::mfg::Toggle>, set: fn(bool)) {
+    let Some(t) = row else { return };
+    let cur = t.on as u32;
+    if let Some(v) = draw_list(leaked_list(list), aa, &[(0, b"Off"), (1, b"On")], label, t.desc, t.usable, cur) {
+        if v != cur && t.usable {
+            set(v == 1);
         }
     }
 }

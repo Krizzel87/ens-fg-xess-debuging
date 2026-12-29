@@ -3,7 +3,8 @@ EnshroudedFrameGen 1.2.5
 https://github.com/david-dorner/ens-fg
 
 Adds to Enshrouded:
-  * Frame Generation: Off / DLSS FG (NVIDIA, 2x - 6x) / FSR FG (AMD FidelityFX, 2x)
+  * Frame Generation: Off / DLSS FG (NVIDIA, 2x - 6x) / FSR FG (AMD FidelityFX, 2x) /
+    XeSS FG (Intel, 2x; 2x - 4x on Arc)
   * DLSS Preset selection: Auto / M / L / K / J, applied instantly
   * FPS overlay (top left): "game fps / shown fps", updated every second
 
@@ -19,6 +20,10 @@ Requirements
       RTX 40 series: 2x; 3x - 6x with the experimental unlocker (see below)
       RTX 20 / 30 series: 2x - 6x with the experimental unlocker (see below)
   * FSR FG: a graphics card with a Vulkan driver (it runs on the GPU like any shader).
+  * XeSS FG: a graphics card with Direct3D 12.
+      GeForce RTX: 2x; 3x - 6x with the experimental unlocker (see below)
+      Intel Arc:   2x - 4x
+      AMD:         2x
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
 Tested on: GeForce RTX 5080; the unlocker on an RTX 3060 Ti at 2x - 6x. RTX 20
@@ -35,7 +40,8 @@ Install
 3. Extract the whole zip into that folder. Afterwards it must look like this:
      enshrouded.exe
      vulkan-1.dll                     <- from the zip, next to enshrouded.exe
-     Mods\EnshroudedFrameGen\         <- from the zip: NVIDIA / AMD / MFG-Unlocker DLLs,
+     Mods\EnshroudedFrameGen\         <- from the zip: NVIDIA / AMD / Intel /
+                                         MFG-Unlocker DLLs,
                                          licenses, this README; settings and logs appear here
 4. Start the game.
 
@@ -65,14 +71,15 @@ of the two at its default.
 Use
 ---
 Settings > Graphics:
-  * "Frame Generation" (directly above Anti-Aliasing): Off / DLSS FG / FSR FG.
+  * "Frame Generation" (directly above Anti-Aliasing): Off / DLSS FG / FSR FG /
+    XeSS FG.
     Only what your graphics card supports is listed. Switching takes a moment (the screen
     may go black or flash once).
-  * "Frame Generation Mode" (shown below it while DLSS FG is selected): 2x ... 6x, only
+  * "Frame Generation Mode" (shown below it with DLSS FG or XeSS FG): 2x ... 6x, only
     the multipliers your card supports.
   * VSync: DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected the
     mod switches VSync off and greys it out. It is switched back on when you leave
-    DLSS FG. FSR FG keeps your VSync setting.
+    DLSS FG. FSR FG and XeSS FG keep your VSync setting.
   * "DLSS Preset" (below the DLSS quality row; with DLAA below Anti-Aliasing):
       Auto - recommended: picks the preset for your card
                RTX 40 series and newer: M (L at Ultra Performance)
@@ -110,7 +117,7 @@ Higher modes cost more on older cards; start with 2x.
 
 It uses MFG-Unlocker 1.8.1 (by dashdogy), which is in the mod folder. On RTX 20 / 30 / 40 it is
 loaded when the game starts, but unlocks nothing while the row is Off. On other cards, or in a
-PC that also has an RTX 50, it is never loaded. To never load it on your card either, set
+PC that also has an RTX 50, it is not loaded for DLSS FG. To never load it on your card either, set
 mfg_unlocker=0 in ens-fg.ini; the row is gone then.
 
   * The mod checks that generated frames really appear. If a mode above 2x shows none within 10
@@ -125,12 +132,23 @@ mfg_unlocker=0 in ens-fg.ini; the row is gone then.
     the file the row is gone and the rest of the mod works as usual.
 
 
+GeForce RTX: XeSS FG Unlocker (experimental)
+--------------------------------------------
+With XeSS FG selected, Settings > Graphics has the row "XeSS FG Unlocker (Experimental)". It is off by
+default. Set it to On and Frame Generation Mode offers 3x - 6x for XeSS FG after a few seconds; the
+picture stands still for a moment then. It uses the same MFGUnlocker.dll, also on RTX 50, and only
+loads it when the row is On and XeSS FG is selected.
+  * If a mode does not show all its frames, XeSS FG goes back to 2x until you switch the row off and on.
+  * If the game crashes with it, the row is Off at the next start.
+
+
 Settings file
 -------------
 Mods\EnshroudedFrameGen\ens-fg.ini is created on the first start; every setting has a
 comment above it. The menu and hotkeys write to it. Useful ones:
   enabled=0           the whole mod off (the game runs as without it)
   fsr=0               no FSR FG; the AMD DLLs are never loaded
+  xess_fg_unlocker=0  XeSS FG stays at 2x on GeForce RTX
   dlssg=0             no DLSS FG
   mfg_unlocker=0      never load the DLSS FG Unlocker (RTX 20 / 30 / 40)
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
@@ -181,9 +199,10 @@ Troubleshooting
 Credits / licenses
 ------------------
 This mod uses NVIDIA DLSS (Super Resolution and Frame Generation), NVIDIA Streamline,
+Intel XeSS Frame Generation (through ensxefg_bridge.dll by Krizzel87),
 AMD FidelityFX Frame Generation, and the optional MFG-Unlocker v1.8.1. The NVIDIA and
 AMD files in Mods\EnshroudedFrameGen are unmodified, signed releases (Streamline SDK
-2.14.16, DLSS SDK 310.9.16, FidelityFX SDK 2.4.0). MFGUnlocker.dll is a derivative of
+2.14.16, DLSS SDK 310.9.16, FidelityFX SDK 2.4.0), and so are libxess_fg.dll and libxell.dll from Intel. MFGUnlocker.dll is a derivative of
 the official v1.8.1 release with its optional overlay disabled by one three-byte patch.
 It is not Authenticode-signed; the official release zip/DLL and the integration copy are
 pinned by SHA-256 in the build and checked again at startup before the DLL is loaded. Its
@@ -193,6 +212,6 @@ The mod's own code is MIT-licensed. The upstream source is
 https://github.com/david-dorner/ens-fg; MFG-Unlocker is
 https://github.com/dashdogy/MFG-Unlocker.
 
-This mod is not affiliated with, sponsored or endorsed by Keen Games, NVIDIA or AMD.
+This mod is not affiliated with, sponsored or endorsed by Keen Games, NVIDIA, AMD or Intel.
 NVIDIA, GeForce RTX, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation.
 AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc.

@@ -8,6 +8,7 @@
 // (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: seen after HDR was switched off while XeSS FG was on).
 #include "ensxefg_bridge.h"
 #include "xefg.h"
+#include "unlocker.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -115,6 +116,7 @@ struct State {
     uint64_t presented{};
     bool stuck{};      // Vulkan did not get the window back: this output stays, without XeSS FG
     bool fgFailed{};   // XeFG does not work: Vulkan for the rest of the session
+    uint32_t interpolated{1};  // for the next output: generated images per frame
     int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
     bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
 };
@@ -453,6 +455,16 @@ HWND make_child(HWND game) {
     return h;
 }
 
+// The output ends, once nobody uses its XeSS FG any more: the game's other threads may still be in
+// h_submit with it. The caller has made the GPU idle.
+void drop_presenter() {
+    State& s = S();
+    set_current(nullptr);
+    const std::weak_ptr<ensx::Xefg> fg = s.presenter->fg;
+    s.presenter.reset();
+    for (int i = 0; i < 200 && !fg.expired(); ++i) Sleep(1);
+}
+
 // DXGI-Swapchain anlegen oder an die neue Groesse anpassen. Mit XeFG ist es dessen Proxy.
 bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
     State& s = S();
@@ -464,10 +476,8 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     if (s.presenter) {
         wait_presenter_idle();
         if (s.presenter->fg) s.presenter->fg->disable();
-        if (s.presenter->hwnd != hwnd) {
-            set_current(nullptr);
-            s.presenter.reset();
-        }
+        // MFG-Unlocker only works on XeSS FG contexts made after it started
+        if (s.presenter->hwnd != hwnd || ensx::unlocker::state() == ensx::unlocker::Offered) drop_presenter();
     }
     if (s.presenter) {
         RECT rc{};
@@ -501,7 +511,8 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         d.Flags = p->flags;
-        p->fg = ensx::Xefg::create(d3d, s.init.interpolated, s.init.log);
+        ensx::unlocker::start(d3d, s.init.log);  // nothing to do unless it was offered
+        p->fg = ensx::Xefg::create(d3d, s.interpolated, s.init.log);
         if (!p->fg || !p->fg->init(queue, factory.Get(), p->child, d, p->chain.ReleaseAndGetAddressOf())) {
             p->chain.Reset();
             return false;
@@ -696,12 +707,14 @@ VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchain
     }
     const HWND window = hwnd;
     // The three calls into ens-fg run without the lock: it waits for the GPU and destroys swap-chains.
-    if (hwnd && s.init.wanted && !s.init.wanted()) hwnd = nullptr;
+    const int wanted = hwnd && s.init.wanted ? s.init.wanted() : 1;
+    if (wanted <= 0) hwnd = nullptr;
     if (hwnd && !holding && s.init.release) s.init.release(dev, ci->oldSwapchain, a);
     VkSwapchainCreateInfoKHR mine = *ci;
     {
         std::lock_guard<std::mutex> l(s.mx);
         s.stuck = false;
+        s.interpolated = static_cast<uint32_t>(std::max(wanted, 1));
         if (hwnd) {
             const char* no = create_xess(ci, hwnd, fmt, space, out);
             if (!no) return VK_SUCCESS;
@@ -1286,5 +1299,7 @@ int ensx_state(void) { return g_state.load(); }
 int ensx_max_interpolated(void) { return g_maxInterpolated.load(); }
 int ensx_last_shown(void) { return g_shown.load(); }
 void ensx_set_limit(uint32_t fps) { g_limit = fps; }
+void ensx_offer_unlocker(void* module) { ensx::unlocker::offer(module); }
+int ensx_unlocker_state(void) { return ensx::unlocker::state(); }
 
 } // extern "C"

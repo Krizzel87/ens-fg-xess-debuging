@@ -1,4 +1,5 @@
 #include "xefg.h"
+#include "unlocker.h"
 
 #include <xell/xell_d3d12.h>
 #include <xess_fg/xefg_swapchain_d3d12.h>
@@ -109,7 +110,9 @@ std::shared_ptr<Xefg> Xefg::create(ID3D12Device* device, uint32_t interpolated, 
     x->p = std::make_unique<Impl>();
     Impl& s = *x->p;
     s.log = log;
-    s.interpolated = std::clamp(interpolated, 1u, 3u);
+    // Intel's own maximum is 3 (4x); MFG-Unlocker's is 5
+    const uint32_t most = unlocker::state() == unlocker::InUse ? 5 : 3;
+    s.interpolated = std::clamp(interpolated, 1u, most);
     QueryPerformanceFrequency(&s.freq);
     const std::wstring dir = own_dir();
     HMODULE ll = LoadLibraryExW((dir + L"libxell.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -137,7 +140,7 @@ std::shared_ptr<Xefg> Xefg::create(ID3D12Device* device, uint32_t interpolated, 
     xefg_swapchain_properties_t props{};
     r = s.xefgSwapChainGetProperties(s.fg, &props);
     s.check("xefgSwapChainGetProperties", r);
-    if (r >= 0 && props.maxSupportedInterpolations) s.maxInterpolated = std::min(props.maxSupportedInterpolations, 3u);
+    if (r >= 0 && props.maxSupportedInterpolations) s.maxInterpolated = std::min(props.maxSupportedInterpolations, most);
     if (r >= 0 && props.maxSupportedInterpolations && s.interpolated > props.maxSupportedInterpolations) {
         say(log, "%u Zwischenbilder verlangt, GPU kann %u", s.interpolated, props.maxSupportedInterpolations);
         s.interpolated = props.maxSupportedInterpolations;

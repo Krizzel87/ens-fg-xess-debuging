@@ -21,7 +21,7 @@ FetchContent_Declare(xess
   URL https://github.com/intel/xess/archive/de0fb9c1c510661c571164e1418ceca8101dab69.tar.gz)
 FetchContent_MakeAvailable(xess)
 
-add_library(ensxefg_bridge SHARED src/d3d12_bridge.cpp src/probe.cpp src/swapchain.cpp src/xefg.cpp)
+add_library(ensxefg_bridge SHARED src/d3d12_bridge.cpp src/probe.cpp src/swapchain.cpp src/unlocker.cpp src/xefg.cpp)
 target_include_directories(ensxefg_bridge PRIVATE ${xess_SOURCE_DIR}/inc)
 target_include_directories(ensxefg_bridge PUBLIC include)
 target_compile_definitions(ensxefg_bridge PRIVATE

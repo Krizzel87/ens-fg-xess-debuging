@@ -60,10 +60,11 @@ pub struct FgCfg {
     pub test_pause: bool,
     /// hidden test switch: every this many frames another frame generation is selected (0 = never)
     pub test_cycle: u32,
+    pub test_toggle: u32,
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
 }
 pub fn test_pause() -> bool {
     cfg().test_pause
@@ -103,6 +104,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         hud_tags: b("fg_hud_tags", true),
         test_pause: b("fg_test_pause", false),
         test_cycle: get("fg_test_cycle").and_then(|v| v.parse().ok()).unwrap_or(0),
+        test_toggle: get("fg_test_toggle").and_then(|v| v.parse().ok()).unwrap_or(0),
     }
 }
 
@@ -785,10 +787,11 @@ pub const BACKEND_NAMES: [&str; 4] = ["Off", "DLSS FG", "FSR FG", "XeSS FG"];
 pub fn xess_available() -> bool {
     enabled() && crate::xefg::available()
 }
-/// XeSS FG multiplier (2..4, at most what the GPU can do); shares fg_mode with DLSS FG.
+/// Highest XeSS FG multiplier to offer now (4 on Intel Arc, else 2 or what the unlocker allows).
 pub fn xess_max_mult() -> u32 {
-    crate::xefg::max_interpolated() + 1
+    crate::xess_unlock::limit(crate::xefg::max_interpolated() + 1)
 }
+/// The multiplier wanted, at most what the GPU can do; shares fg_mode with DLSS FG.
 pub fn xess_mult() -> u32 {
     dlss_mult().min(xess_max_mult()).max(2)
 }
@@ -852,6 +855,7 @@ static LAST_BACKEND: AtomicU32 = AtomicU32::new(0);
 fn hotkeys() {
     static WAS_DOWN: AtomicBool = AtomicBool::new(false);
     overlay_hotkey();
+    crate::xess_unlock::tick();
     test_cycle();
     let down = hotkey_down(cfg().hotkey);
     if !down || WAS_DOWN.swap(down, Relaxed) || !foreground_is_ours() {
@@ -883,9 +887,16 @@ fn hotkeys() {
 }
 /// `fg_test_cycle=N` (hidden, not in the ini): every N frames the next frame generation, in an
 /// order that goes through each change from one to another once. The ini keeps the user's choice.
+/// `fg_test_toggle=N`: every N frames "XeSS FG Unlocker" is switched over.
 fn test_cycle() {
     const ORDER: [u32; 12] = [1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3, 0];
     static N: AtomicU32 = AtomicU32::new(0);
+    static T: AtomicU32 = AtomicU32::new(0);
+    if cfg().test_toggle > 0 && (T.fetch_add(1, Relaxed) + 1) % cfg().test_toggle == 0 {
+        if let Some(t) = crate::xess_unlock::toggle() {
+            crate::xess_unlock::set_toggle(!t.on);
+        }
+    }
     let every = cfg().test_cycle;
     if every == 0 {
         return;
@@ -910,7 +921,7 @@ pub fn dlss_mult() -> u32 {
 pub fn request_mult(m: u32) {
     let m = m.clamp(2, 6);
     if REQUESTED_MULT.swap(m, SeqCst) != m {
-        set_ini("fg_mode", &m.to_string(), "# frame generation multiplier: DLSS FG 2..6, XeSS FG 2..4 (set by the graphics menu)");
+        set_ini("fg_mode", &m.to_string(), crate::ini_comment("fg_mode"));
     }
 }
 pub fn enabled() -> bool {
@@ -1360,13 +1371,14 @@ pub(crate) fn xefg_begin_frame() {
 }
 
 /// The bridge asks for each new swap-chain: through XeSS FG?
-pub(crate) fn xefg_wanted() -> bool {
-    wanted_output() == Output::XeFG
+/// 0 = no, else with this many generated images per frame (at most what the GPU can do).
+pub(crate) fn xefg_wanted() -> i32 {
+    if wanted_output() == Output::XeFG { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }
 }
 
 /// ... and at each acquire while it has the window: does the game have to make a new one?
 pub(crate) fn xefg_leave() -> bool {
-    switch_wanted()
+    switch_wanted() || crate::xess_unlock::rebuild_wanted()
 }
 
 /// XeSS FG takes over: DLSS-G and FidelityFX end. The last Vulkan swap-chain stays alive below the
@@ -1806,6 +1818,8 @@ fn output() -> Output {
 /// The one the selected frame generation needs. Off keeps whatever there is.
 fn wanted_output() -> Output {
     match effective_backend() {
+        // one switch when MFG-Unlocker is loaded, instead of one now and one then
+        XESS if crate::xess_unlock::loading() => output(),
         XESS => Output::XeFG,
         0 if crate::xefg::owns_output() => Output::XeFG,
         b if fsr::want_chain(b) => Output::FidelityFX,

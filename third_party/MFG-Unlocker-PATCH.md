@@ -1,6 +1,6 @@
 # MFG-Unlocker integration copy
 
-DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40 use the official MFG-Unlocker v1.8.1 binary from:
+DLSS FG on RTX 20 / 30, 3x - 6x on RTX 40, and XeSS FG 3x - 6x on GeForce RTX use the official MFG-Unlocker v1.8.1 binary from:
 
 https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip
 
@@ -20,7 +20,8 @@ host and its resolver hooks return raw device functions to the game. That bypass
 device and swap-chain wrappers. It also conflicts with RTX 30's native DLSS-G path when the
 proxy and MFG-Unlocker are both loaded.
 
-The native backend does not need MFG-Unlocker's overlay, menu or XeMFG frontend. The
+Neither the native backend nor XeSS FG (which `xefg-bridge/src/unlocker.cpp` starts through the
+export `MfgXeMFGProviderGetApi`) needs MFG-Unlocker's overlay or menu. The
 integration copy disables only `single_module::OverlayAllowed()` (RVA `0x11EC24`, file offset
 `0x11E024` in this pinned binary):
 
@@ -40,6 +41,6 @@ behaviour is changed. MFG-Unlocker is MIT-licensed; its licence and third-party 
 included in `licenses`. The patch is specific to the pinned binary and fails closed if the
 official bytes differ.
 
-At startup `src/mfg.rs` computes the SHA-256 of the companion before `LoadLibrary` and
+`src/mfg.rs` computes the SHA-256 of the companion before every `LoadLibrary` and
 accepts only `043c03da...99cdc`. The official original (`9e2173a1...1e8fa7`) is rejected
 even though its file version and export table are identical.

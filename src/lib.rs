@@ -49,6 +49,7 @@ mod metering;
 mod mfg;
 mod patch;
 mod xefg;
+mod xess_unlock;
 
 type HMODULE = *mut c_void;
 type Pfn = usize;
@@ -304,16 +305,17 @@ struct Cfg {
     dlssg: bool,
     mfg_unlocker: bool,
     dlss_fg_unlocker: bool,
+    xess_fg_unlocker: bool,
     verbose: bool,
     ignore_crash_guard: bool,
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 18] = [
+const INI_KEYS: [(&str, &str, &str); 19] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
-    ("fg_mode", "2", "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)"),
+    ("fg_mode", "2", "# frame generation multiplier for DLSS FG and XeSS FG: 2..6 = 2x..6x, as far as the graphics card can do it (set by the graphics menu)"),
     ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
     ("overlay", "0", "# FPS overlay top-left: game fps / shown fps (1 = shown)"),
@@ -321,8 +323,9 @@ const INI_KEYS: [(&str, &str, &str); 18] = [
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
     ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
-    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40) and hides its menu switch"),
+    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40, or with xess_fg_unlocker=1) and hides its menu switches"),
     ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
+    ("xess_fg_unlocker", "0", "# EXPERIMENTAL XeSS FG Unlocker: 1 = offer XeSS FG 3x - 6x on GeForce RTX; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
     ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
@@ -411,6 +414,7 @@ fn read_cfg(fg: &Path) -> Cfg {
         dlssg: get("dlssg", true),
         mfg_unlocker: get("mfg_unlocker", true),
         dlss_fg_unlocker: get("dlss_fg_unlocker", false),
+        xess_fg_unlocker: get("xess_fg_unlocker", false),
         verbose: get("verbose", false),
         ignore_crash_guard: get("ignore_crash_guard", false),
     }
@@ -669,6 +673,7 @@ fn state() -> &'static State {
             }
             // after a session that ended early with MFG-Unlocker it is not loaded, so Streamline
             // (FSR FG, RTX 40's own 2x) is not given up because of it
+            xess_unlock::start(cfg.mfg_unlocker, cfg.xess_fg_unlocker);
             cfg.mfg_unlocker = mfg::start(cfg.mfg_unlocker, cfg.dlss_fg_unlocker, unclean == 1 && guard_had_mfg(&sentinel));
             let with_mfg = mfg::will_load(fg, cfg.dlssg && cfg.mfg_unlocker);
             let guard = format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\nmfg={}\r\n", with_mfg as u32);
@@ -945,6 +950,7 @@ fn arm_guard_clear() {
 /// orderly shutdown (the game destroyed its Vulkan device): not a crash
 pub(crate) fn guard_clean_exit() {
     mfg::unmark();
+    xess_unlock::unmark();
     if let Some(p) = SENTINEL.get() {
         if std::fs::remove_file(p).is_ok() {
             log("game shut down cleanly before 15 s: crash guard cleared");
@@ -1207,7 +1213,7 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         stabilize_extension_names(ci2.as_ptr() as usize);
         let untouched = arr2[1] == 0x10;
         log(&format!("SELFTEST createDevice names: moved={moved} names_ok={ok_names} bad_ptr_untouched={untouched}"));
-        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && metering::selftest() && mfg::selftest();
+        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && metering::selftest() && mfg::selftest() && xess_unlock::selftest();
         // last: switches this process's export table for good
         let co_ok = coexist::selftest();
         if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }

@@ -120,7 +120,7 @@ static bool g_keep_going, g_vsync;
 static VkColorSpaceKHR g_space;
 static int g_want = 1;  // XeSS FG selected
 static bool g_on_xess, g_old_first;  // g_old_first: destroy the old swap-chain before making the new one
-static int on_wanted() { return g_want; }
+static int on_wanted() { return g_want ? static_cast<int>(g_interpolated) : 0; }
 static int on_leave() { return !g_want; }
 static void on_release(VkDevice, VkSwapchainKHR old, const VkAllocationCallbacks*);
 static void on_swapchain(uint32_t, uint32_t, VkFormat, VkColorSpaceKHR, const uint64_t*, uint32_t) {}
@@ -416,7 +416,7 @@ int main(int argc, char** argv) {
     vkGetDeviceQueue(g_dev, fam, 0, &g_queue);
     VkQueue second{};
     if (queues > 1) vkGetDeviceQueue(g_dev, fam, 1, &second);
-    EnsxInit init{sizeof(EnsxInit), sizeof(EnsxFrame), inst, g_pd, g_dev, gipa, bridge_log, second, on_frame, 1, on_swapchain, on_wanted, on_release, on_leave};
+    EnsxInit init{sizeof(EnsxInit), sizeof(EnsxFrame), inst, g_pd, g_dev, gipa, bridge_log, second, on_frame, on_swapchain, on_wanted, on_release, on_leave};
     if (!g_mod) p_init(&init);
     if (nv) {
 #define DEV(p, n) p = reinterpret_cast<PFN_##n>(vkGetDeviceProcAddr(g_dev, #n))

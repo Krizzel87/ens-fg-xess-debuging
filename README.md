@@ -4,6 +4,7 @@
 graphics menu:
 
 - **Frame Generation**: Off / **DLSS FG** (NVIDIA, 2x–6x) / **FSR FG** (AMD FidelityFX, 2x)
+  / **XeSS FG** (Intel, 2x; 2x–4x on Arc)
 - **DLSS Preset**: Auto / M / L / K / J, applied instantly
 - **FPS overlay** (F9): game fps / shown fps
 
@@ -34,6 +35,8 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | DLSS FG 2x | GeForce RTX 40 series or newer; RTX 20 / 30 series with the experimental unlocker |
 | DLSS FG 3x–6x | GeForce RTX 50 series; RTX 20 / 30 / 40 series with the experimental unlocker |
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
+| XeSS FG 2x | a graphics card with Direct3D 12 (Arc: up to 4x; untested) |
+| XeSS FG 3x–6x | a GeForce RTX card with the experimental XeSS FG unlocker |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
 The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics menu. It is only shown
@@ -64,6 +67,11 @@ prologues) to get the frame inputs (depth, motion vectors, camera), to add the m
 pass DLSS preset hints. FSR FG uses FidelityFX's frame-interpolation swap chain; the mod
 converts the game's motion vectors for it with a small compute shader.
 
+XeSS FG only exists for Direct3D 12. `ensxefg_bridge.dll` (C++, `xefg-bridge/`, by Krizzel87) gives the
+game Vulkan images that Direct3D 12 can open as well, and shows them through Intel's swap chain in a
+child window of its own. Switching between the three asks the game to re-create its swap chain, and
+the new one is made by whoever is selected.
+
 The HUD stays sharp in generated frames with HDR on and off. With HDR on, the mod rebuilds a
 HUD-less frame by replaying the game's final composite with an empty UI, and hands both
 backends that frame plus the UI. With HDR off, the game draws its UI straight onto the
@@ -86,11 +94,15 @@ the game keeps running.
 | `src/fg/hud.rs` | HDR: HUD-less colour + UI inputs by replaying the game's composite pass |
 | `src/fg/realsc.rs` | book-keeping of the real swap-chains Streamline and FidelityFX create |
 | `src/fg/reflex.rs` | hands NVIDIA Reflex between the game and Streamline |
+| `src/fg/uikeep.rs` | HDR off, DLSS FG: puts the UI of the real frame onto generated ones |
 | `src/fg/overlay.rs` | FPS overlay |
 | `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation menu rows, VSync lock |
 | `src/dlss.rs` | DLSS Preset row, NGX preset hints, instant re-create, NGX search path for the mod folder |
 | `src/gpu.rs` | GeForce generation of the installed cards and of the one the game uses |
 | `src/mfg.rs` | MFG-Unlocker companion for RTX 20 / 30 / 40: checks, loading, multiplier limits, runtime check |
+| `src/xefg.rs` | XeSS FG: loads the bridge, hands it each frame's inputs |
+| `src/xess_unlock.rs` | MFG-Unlocker for XeSS FG 3x–6x: loading in the background, checks, menu switch |
+| `xefg-bridge/` | XeSS FG output in C++: shared images, Direct3D 12 swap chain, Intel's XeSS FG and XeLL. `test/present_test.cpp` runs it without the game |
 | `src/patch.rs` | call-site redirection, game build detection, signature search |
 | `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
 | `shaders/` | `mv_convert.comp`, `overlay_blend.comp` and their compiled `.spv` (embedded at build time) |
@@ -98,15 +110,17 @@ the game keeps running.
 | `release/README.txt` | user guide shipped in the zip |
 | `docs/MFG-UNLOCKER.md` | how MFG-Unlocker is integrated, log lines, failure handling |
 | `docs/nexus/` | description and changelog of the Nexus Mods page, uploaded by `.github/workflows/nexus*.yml` |
-| `tools/fetch-third-party.ps1` | downloads and verifies NVIDIA / AMD / MFG-Unlocker, then prepares the pinned integration companion |
+| `tools/fetch-third-party.ps1` | downloads and verifies NVIDIA / AMD / Intel / MFG-Unlocker, then prepares the pinned integration companion |
 | `tools/prepare-mfg-unlocker.ps1` | applies the pinned three-byte overlay disable to the official MFG-Unlocker DLL and verifies the derivative |
+| `tools/build-bridge.ps1` | builds `ensxefg_bridge.dll` into `target\xefg-bridge` |
 | `tools/selftest.ps1` | loads the built DLL outside the game and runs its self-test (needs a Vulkan driver) |
 | `package.ps1` | fetch, build, verify, and write `dist/EnshroudedFrameGen-<version>.zip` |
 
 ## Build
 
 Requirements: Windows, Rust with the `x86_64-pc-windows-gnu` toolchain
-(`rustup toolchain install stable-x86_64-pc-windows-gnu`), PowerShell.
+(`rustup toolchain install stable-x86_64-pc-windows-gnu`), PowerShell; for
+XeSS FG also Visual Studio 2022 (or its Build Tools) with *Desktop development with C++*.
 
 ```powershell
 cargo build --release                     # target\release\vulkan_1.dll
@@ -123,18 +137,19 @@ and publishes a GitHub Release whose notes are that changelog section (the build
 
 ## Third-party components
 
-The release zip contains NVIDIA/AMD redistributables checked against
+The release zip contains NVIDIA/AMD/Intel redistributables checked against
 [`third_party/SHA256SUMS`](third_party/SHA256SUMS):
 
 - NVIDIA Streamline SDK 2.14.16 (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.pcl`, `sl.reflex`,
   `NvLowLatencyVk`)
 - NVIDIA DLSS SDK 310.9.16 (`nvngx_dlss`, `nvngx_dlssg`)
 - AMD FidelityFX SDK 2.4.0 (`amd_fidelityfx_loader_vk`, `amd_fidelityfx_framegeneration_vk`)
+- Intel XeSS SDK (`libxess_fg` 1.3.1, `libxell` 1.3.2)
 - MFG-Unlocker v1.8.1: official DLL SHA-256 `9e2173a1...1e8fa7`; packaged integration
   derivative `MFGUnlocker.dll` SHA-256 `043c03da...99cdc`. The derivative only makes
   `OverlayAllowed()` return false; see [the patch note](third_party/MFG-Unlocker-PATCH.md).
 
-The NVIDIA and AMD files are Authenticode-signed. MFG-Unlocker and its integration copy are
+The NVIDIA, AMD and Intel files are Authenticode-signed. MFG-Unlocker and its integration copy are
 not Authenticode-signed; the release zip, official DLL and integration copy hashes are
 pinned. The companion loads only from the mod folder. Its MIT licence and third-party notice
 (including Intel-derived XeSS program data and Dear ImGui, MinHook and Ultimate ASI Loader
@@ -143,9 +158,10 @@ terms) are in
 
 ## License
 
-The mod's own source code is under the [MIT License](LICENSE). The NVIDIA and AMD files are
+The mod's own source code is under the [MIT License](LICENSE). The NVIDIA, AMD and Intel files are
 under their own licenses (above).
 
-Not affiliated with, sponsored or endorsed by Keen Games, NVIDIA or AMD. NVIDIA, GeForce RTX,
+Not affiliated with, sponsored or endorsed by Keen Games, NVIDIA, AMD or Intel. NVIDIA, GeForce RTX,
 DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation; AMD, FidelityFX and FSR are
-trademarks of Advanced Micro Devices, Inc.
+trademarks of Advanced Micro Devices, Inc.; Intel, Arc and XeSS are trademarks of Intel
+Corporation.

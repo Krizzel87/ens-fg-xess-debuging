@@ -24,7 +24,6 @@ struct BridgeInit {
     log: unsafe extern "C" fn(*const c_char),
     acquire_queue: usize,
     frame: unsafe extern "C" fn(u32, u32, *mut Frame) -> i32,
-    interpolated: u32,
     swapchain: unsafe extern "C" fn(u32, u32, u32, u32, *const u64, u32),
     wanted: unsafe extern "C" fn() -> i32,
     release: unsafe extern "C" fn(usize, u64, *const c_void),
@@ -83,7 +82,7 @@ pub fn max_interpolated() -> u32 {
     match MAX_FN.load(Relaxed) {
         0 => 1,
         // SAFETY: ensx_max_interpolated of ensxefg_bridge.h; it only reads an atomic.
-        f => unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() }.clamp(1, 3) as u32,
+        f => unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() }.clamp(1, 5) as u32,
     }
 }
 
@@ -94,8 +93,35 @@ fn last_shown() -> u32 {
     match SHOWN_FN.load(Relaxed) {
         0 => 1,
         // SAFETY: ensx_last_shown of ensxefg_bridge.h; it only reads an atomic.
-        f => unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() }.clamp(0, 4) as u32,
+        f => unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() }.clamp(0, 6) as u32,
     }
+}
+
+static OFFER_FN: AtomicUsize = AtomicUsize::new(0);
+static UNLOCKER_FN: AtomicUsize = AtomicUsize::new(0);
+pub const UNLOCKER_REFUSED: i32 = -1;
+/// waits for the next XeSS FG swap-chain
+pub const UNLOCKER_OFFERED: i32 = 1;
+pub const UNLOCKER_IN_USE: i32 = 2;
+
+/// Hand MFG-Unlocker (loaded and ready) to the bridge, which starts it with its next swap-chain.
+pub fn offer_unlocker(module: usize) {
+    let f = OFFER_FN.load(Relaxed);
+    if f != 0 {
+        // SAFETY: ensx_offer_unlocker of ensxefg_bridge.h; the module stays loaded for good.
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize)>(f)(module) }
+    }
+}
+pub fn unlocker_state() -> i32 {
+    match UNLOCKER_FN.load(Relaxed) {
+        0 => 0,
+        // SAFETY: ensx_unlocker_state of ensxefg_bridge.h; it only reads an atomic.
+        f => unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(f)() },
+    }
+}
+/// XeSS FG does not work (any more) in this session.
+pub fn failed() -> bool {
+    state() < 0
 }
 
 /// The bridge shows the picture.
@@ -289,7 +315,11 @@ unsafe extern "C" fn frame(swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
         set_limit(if crate::fg::effective_backend() == crate::fg::XESS { crate::fg::xess_limit() } else { 0 });
         let filled = if crate::fg::effective_backend() == crate::fg::XESS {
             // SAFETY: the bridge passes a writable EnsxFrame.
-            unsafe { out.as_mut() }.is_some_and(|out| frame_data(out).is_some())
+            let filled = unsafe { out.as_mut() }.is_some_and(|out| frame_data(out).is_some());
+            if filled {
+                crate::xess_unlock::check(crate::fg::xess_mult(), last_shown());
+            }
+            filled
         } else {
             // off in the menu: drop the queued inputs, start fresh when it is switched on
             let _ = crate::fg::xefg_take_inputs();
@@ -321,7 +351,7 @@ unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, i
 }
 
 unsafe extern "C" fn wanted() -> i32 {
-    std::panic::catch_unwind(crate::fg::xefg_wanted).unwrap_or(false) as i32
+    std::panic::catch_unwind(crate::fg::xefg_wanted).unwrap_or(0)
 }
 
 unsafe extern "C" fn release(dev: usize, old: u64, alloc: *const c_void) {
@@ -352,14 +382,14 @@ fn present_fns() -> Option<(Hook, Init)> {
             crate::log("XeFG: ensxefg_bridge.dll does not load");
             return None;
         }
-        let names = [c"ensx_hook", c"ensx_present_init", c"ensx_state", c"ensx_max_interpolated", c"ensx_last_shown", c"ensx_set_limit", c"ensx_probe"];
+        let names = [c"ensx_hook", c"ensx_present_init", c"ensx_state", c"ensx_max_interpolated", c"ensx_last_shown", c"ensx_set_limit", c"ensx_probe", c"ensx_offer_unlocker", c"ensx_unlocker_state"];
         // SAFETY: valid module, NUL-terminated names.
         let f = names.map(|n| unsafe { crate::GetProcAddress(m, n.as_ptr() as *const u8) } as usize);
         if let Some(i) = f.iter().position(|f| *f == 0) {
             crate::log(&format!("XeFG: {:?} is missing in ensxefg_bridge.dll (take it and vulkan-1.dll from the same build)", names[i]));
             return None;
         }
-        for (slot, f) in [&STATE_FN, &MAX_FN, &SHOWN_FN, &LIMIT_FN, &PROBE_FN].into_iter().zip(&f[2..]) {
+        for (slot, f) in [&STATE_FN, &MAX_FN, &SHOWN_FN, &LIMIT_FN, &PROBE_FN, &OFFER_FN, &UNLOCKER_FN].into_iter().zip(&f[2..]) {
             slot.store(*f, Relaxed);
         }
         // SAFETY: signatures of ensxefg_bridge.h.
@@ -400,7 +430,6 @@ pub fn device_created(physical: usize, device: usize) {
         log: bridge_log,
         acquire_queue: crate::fg::fsr::acquire_queue(),
         frame,
-        interpolated: 1, // to start with; the menu's choice comes with each frame
         swapchain,
         wanted,
         release,
@@ -412,6 +441,7 @@ pub fn device_created(physical: usize, device: usize) {
         crate::log("XeFG: ensxefg_bridge.dll and vulkan-1.dll are not from the same build -> no XeSS FG");
     } else {
         READY.store(true, Relaxed);
+        crate::xess_unlock::tick(); // XeSS FG selected since the last session: load it behind the loading screen
     }
 }
 

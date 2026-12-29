@@ -1,9 +1,9 @@
-# Builds the release DLL and writes (missing NVIDIA / AMD / MFG-Unlocker DLLs are downloaded first by
+# Builds the release DLL and the XeSS FG bridge and writes (missing NVIDIA / AMD / Intel / MFG-Unlocker DLLs are downloaded first by
 # tools\fetch-third-party.ps1):
 #   dist\EnshroudedFrameGen-<version>.zip       manual install, laid out like the game folder:
 #     vulkan-1.dll                              (next to enshrouded.exe)
-#     Mods\EnshroudedFrameGen\                  NVIDIA + AMD DLLs and the verified MFG-Unlocker
-#                                               integration copy, licenses\, README.txt,
+#     Mods\EnshroudedFrameGen\                  NVIDIA, AMD + Intel DLLs, ensxefg_bridge.dll, the
+#                                               MFG-Unlocker copy, licenses\, README.txt,
 #                                               native.json + a copy of vulkan-1.dll: Kiln's
 #                                               "found in the game folder" list then adds this
 #                                               folder as one native mod
@@ -16,6 +16,7 @@ try {
     & (Join-Path $root "tools\fetch-third-party.ps1")
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    & (Join-Path $root "tools\build-bridge.ps1")
     $ver = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
     $name = "EnshroudedFrameGen-$ver"
     $dist = Join-Path $root "dist"
@@ -24,6 +25,7 @@ try {
     $mod = Join-Path $stage "Mods\EnshroudedFrameGen"
     New-Item -ItemType Directory -Path (Join-Path $mod "licenses") -Force | Out-Null
     Copy-Item (Join-Path $root "target\release\vulkan_1.dll") (Join-Path $stage "vulkan-1.dll")
+    Copy-Item (Join-Path $root "target\xefg-bridge\Release\ensxefg_bridge.dll") (Join-Path $mod "ensxefg_bridge.dll")
     $tp = Join-Path $root "third_party"
     foreach ($line in Get-Content (Join-Path $tp "SHA256SUMS")) {
         if ($line -notmatch '^([0-9a-f]{64})\s+(\S+)$') { continue }

@@ -84,11 +84,11 @@ typedef struct EnsxInit {
     void (*log)(const char* line);
     VkQueue                   acquireQueue;  // eigene Queue der Mod, sonst 0
     EnsxFrameFn frame;                /* NULL = keine Frame Generation */
-    uint32_t interpolated;            /* Zwischenbilder je Bild, 0 = aus */
     /* Neue Swapchain mit den Bildern, die das Spiel bekommt. */
     void (*swapchain)(uint32_t width, uint32_t height, VkFormat, VkColorSpaceKHR,
                       const uint64_t* images, uint32_t count);
-    /* XeSS FG on demand. Each new swap-chain: 1 = through XeSS FG, 0 = a normal Vulkan one. */
+    /* XeSS FG on demand. Each new swap-chain: 0 = a normal Vulkan one, else through XeSS FG, with
+       this many generated images per frame to begin with. */
     int (*wanted)(void);
     /* Before the first XeSS FG swap-chain: nothing may present to the window any more. The Vulkan
        swap-chain can stay (XeSS FG shows its images in a child window of its own).
@@ -111,6 +111,11 @@ ENSXEFG_API int   ensx_max_interpolated(void);
 ENSXEFG_API int   ensx_last_shown(void);
 // XeLL-Limit in ausgegebenen Bildern je Sekunde (0 = keins, sonst 20 bis 1000); jederzeit aenderbar.
 ENSXEFG_API void  ensx_set_limit(uint32_t fps);
+// MFGUnlocker.dll (HMODULE), loaded and ready: more than one generated image per frame on GeForce RTX.
+// It is started when the next XeSS FG swap-chain is made; any thread.
+ENSXEFG_API void  ensx_offer_unlocker(void* module);
+// 0 = not offered, 1 = waits for the next swap-chain, 2 = in use, -1 = it does not work here
+ENSXEFG_API int   ensx_unlocker_state(void);
 
 #ifdef __cplusplus
 }

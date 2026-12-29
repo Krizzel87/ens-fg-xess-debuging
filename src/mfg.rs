@@ -18,7 +18,7 @@
 //! comes from Streamline's presented-frame count while DLSS FG is on (the runtime check below).
 use super::*;
 use crate::gpu::Family;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 /// `MFGUnlocker.integration.dll` produced by `tools/prepare-mfg-unlocker.ps1`. The official
 /// v1.8.1 DLL has the same file version and export, but its overlay bypasses this proxy's
@@ -140,6 +140,11 @@ pub fn status() -> &'static str {
     }
 }
 
+/// Loaded for XeSS FG only (xess_unlock.rs), long after slInit: DLSS FG is not to change through it.
+static LATE: AtomicBool = AtomicBool::new(false);
+/// The loaded companion (HMODULE).
+static MODULE: AtomicUsize = AtomicUsize::new(0);
+
 /// The companion is loaded and owns its backend.
 pub fn active() -> bool {
     STATE.load(Acquire) == STATE_ACTIVE
@@ -147,7 +152,7 @@ pub fn active() -> bool {
 
 /// The companion serves the card the game runs on (this card's generation), otherwise None.
 fn route() -> Option<Family> {
-    if !active() {
+    if !active() && !LATE.load(Acquire) {
         return None;
     }
     Some(crate::gpu::game_family()).filter(|f| matches!(f, Family::Turing | Family::Ampere | Family::Ada))
@@ -163,7 +168,11 @@ pub fn limit(reported: u32) -> u32 {
     if unidentified() {
         return reported.min(2);
     }
-    limit_for(route(), SWITCH.load(Relaxed), reported, LOWERED_MAX.load(Relaxed))
+    limit_for(route(), switched_on(), reported, LOWERED_MAX.load(Relaxed))
+}
+/// The menu switch counts only with a companion that was there before slInit.
+fn switched_on() -> bool {
+    SWITCH.load(Relaxed) && !LATE.load(Acquire)
 }
 fn limit_for(route: Option<Family>, on: bool, reported: u32, lowered: u32) -> u32 {
     match route {
@@ -181,7 +190,7 @@ pub fn may_raise_limit() -> bool {
 /// RTX 20 / 30: DLSS FG exists only through the companion, so not while the switch is off or after a
 /// check that saw no generated frames.
 pub fn locked() -> bool {
-    unidentified() || locked_for(route(), SWITCH.load(Relaxed), RUNTIME_BLOCKED.load(Acquire))
+    unidentified() || locked_for(route(), switched_on(), RUNTIME_BLOCKED.load(Acquire))
 }
 fn locked_for(route: Option<Family>, on: bool, blocked: bool) -> bool {
     matches!(route, Some(Family::Turing | Family::Ampere)) && (!on || blocked)
@@ -366,12 +375,41 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
         ));
         return false;
     }
-    if other_copy_running() {
-        STATE.store(STATE_REJECTED, Release);
-        log("MFG: MFG-Unlocker is already installed on its own (winmm.dll, version.dll, ...) and runs in this game -> our copy is not loaded; remove that file, its overlay can keep frame generation from starting");
-        return false;
+    match accept(&path) {
+        Ok(module) => {
+            MODULE.store(module, Release);
+            STATE.store(STATE_ACTIVE, Release);
+            log("MFG: companion accepted before slInit");
+            true
+        }
+        Err((state, why)) => {
+            STATE.store(state, Release);
+            log(&format!("MFG: {why}"));
+            false
+        }
     }
-    let version = dlss::file_version(&path);
+}
+
+/// For XeSS FG, any time after start-up, on a thread that may wait: the companion's module, and
+/// whether this call loaded it.
+pub fn load_late() -> Result<(usize, bool), String> {
+    if active() {
+        return Ok((MODULE.load(Acquire), false));
+    }
+    let module = accept(&dirs().1.join("MFGUnlocker.dll")).map_err(|(_, why)| why)?;
+    MODULE.store(module, Release);
+    LATE.store(true, Release);
+    Ok((module, true))
+}
+
+/// Check the DLL, load it and have it confirm that it is in charge. Err = (STATE_*, why not).
+fn accept(path: &Path) -> Result<usize, (u32, String)> {
+    let rejected = |why: String| Err((STATE_REJECTED, why));
+    let failed = |why: String| Err((STATE_FAILED, why));
+    if other_copy_running() {
+        return rejected("MFG-Unlocker is already installed on its own (winmm.dll, version.dll, ...) and runs in this game -> our copy is not loaded; remove that file, its overlay can keep frame generation from starting".into());
+    }
+    let version = dlss::file_version(path);
     log(&format!(
         "MFG: companion {} version {}",
         path.display(),
@@ -380,36 +418,27 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
             .unwrap_or_else(|| "unknown".into())
     ));
     if !supported_version(version) {
-        STATE.store(STATE_REJECTED, Release);
-        log("MFG: companion version is not the pinned 1.8.1 series -> not loaded");
-        return false;
+        return rejected("companion version is not the pinned 1.8.1 series -> not loaded".into());
     }
-    let digest = sha256_file(&path);
+    let digest = sha256_file(path);
     let got = digest.as_ref().map(|hash| hex(hash));
     if got.as_deref() != Some(COMPANION_SHA256) {
-        STATE.store(STATE_REJECTED, Release);
-        log(&format!(
-            "MFG: companion SHA-256 {} is not the pinned overlay-free integration copy ({COMPANION_SHA256}) -> not loaded; use the MFGUnlocker.dll packaged by this mod",
+        return rejected(format!(
+            "companion SHA-256 {} is not the pinned overlay-free integration copy ({COMPANION_SHA256}) -> not loaded; use the MFGUnlocker.dll packaged by this mod",
             got.as_deref().unwrap_or("unavailable")
         ));
-        return false;
     }
     log(&format!("MFG: companion SHA-256 verified ({COMPANION_SHA256})"));
     // SAFETY: absolute NUL-terminated path; loading runs the companion's DllMain and its
     // own lifetime pin. The handle is kept for the session and never freed by this module.
-    let module = unsafe { LoadLibraryW(wide(&path).as_ptr()) };
+    let module = unsafe { LoadLibraryW(wide(path).as_ptr()) };
     if module.is_null() {
         let error = std::io::Error::last_os_error();
-        fail(&format!(
-            "LoadLibrary failed for {}: {error}",
-            path.display()
-        ));
-        return false;
+        return failed(format!("LoadLibrary failed for {}: {error}", path.display()));
     }
     let query = proc(module, "MfgUnlockSingleModuleQuery");
     if query == 0 {
-        fail("loaded DLL does not export MfgUnlockSingleModuleQuery; backend ownership is not proven");
-        return false;
+        return failed("loaded DLL does not export MfgUnlockSingleModuleQuery; backend ownership is not proven".into());
     }
     // Version 1 of the public status structure is 64 bytes. Only backendOwner and
     // duplicateSuppressed are used here; overlay counters are diagnostics, not readiness.
@@ -420,8 +449,7 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
     // 64-byte buffer whose requested size matches the v1 contract.
     let queried = unsafe { std::mem::transmute::<usize, QueryFn>(query)(raw.as_mut_ptr()) };
     if queried == 0 {
-        fail("MfgUnlockSingleModuleQuery rejected its v1 status request");
-        return false;
+        return failed("MfgUnlockSingleModuleQuery rejected its v1 status request".into());
     }
     let backend_owner = raw[2];
     let duplicate = raw[3];
@@ -430,12 +458,9 @@ pub fn prepare(fg: &Path, enabled: bool) -> bool {
         raw[1], backend_owner, duplicate, raw[4], raw[5], module as usize
     ));
     if backend_owner != 1 || duplicate != 0 {
-        fail("backend is not owned by this copy (duplicate or suppressed initialisation) -> companion unavailable");
-        return false;
+        return failed("backend is not owned by this copy (duplicate or suppressed initialisation) -> companion unavailable".into());
     }
-    STATE.store(STATE_ACTIVE, Release);
-    log("MFG: companion accepted before slInit");
-    true
+    Ok(module as usize)
 }
 
 /// slInit failed after the companion loaded. Keep the stock fallback and make the log clear.

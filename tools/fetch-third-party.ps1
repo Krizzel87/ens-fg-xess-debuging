@@ -1,5 +1,5 @@
-# Downloads the unmodified NVIDIA, AMD and MFG-Unlocker runtime DLLs the mod builds from into
-# third_party\, from their official GitHub releases, and checks every file against the
+# Downloads the unmodified NVIDIA, AMD, Intel and MFG-Unlocker runtime DLLs the mod builds from into
+# third_party\, from their official GitHub repositories, and checks every file against the
 # SHA-256 pinned in third_party\SHA256SUMS. Files already there with the right hash are kept.
 # The DLLs are not stored in the git repository; package.ps1 runs this script.
 $ErrorActionPreference = "Stop"
@@ -20,6 +20,8 @@ $sources = [ordered]@{
     "nvngx_dlssg.dll"                       = "https://github.com/NVIDIA/DLSS/raw/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
     "amd_fidelityfx_loader_vk.dll"          = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll"
     "amd_fidelityfx_framegeneration_vk.dll" = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll"
+    "libxess_fg.dll"                        = "https://github.com/intel/xess/raw/de0fb9c1c510661c571164e1418ceca8101dab69/bin/libxess_fg.dll"
+    "libxell.dll"                           = "https://github.com/intel/xess/raw/de0fb9c1c510661c571164e1418ceca8101dab69/bin/libxell.dll"
     "MFGUnlocker.dll"                       = "mfgzip:MFGUnlocker.dll"
 }
 
