@@ -43,12 +43,14 @@ try {
         Copy-Item $src (Join-Path $mod $file)
     }
     Copy-Item (Join-Path $tp "licenses\*") (Join-Path $mod "licenses")
-    Copy-Item (Join-Path $root "release\README.txt") (Join-Path $mod "README.txt")
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $readme = [System.IO.File]::ReadAllText((Join-Path $root "release\README.txt")).Replace('@VERSION@', $ver)
+    [System.IO.File]::WriteAllText((Join-Path $mod "README.txt"), $readme, $utf8)
     # Kiln native mod (https://github.com/frostdev-ops/kiln docs/kiln/native-mods.md): native.json
     # may only name DLLs inside its own folder, so the folder carries its own vulkan-1.dll. In a
     # manual install that copy is never loaded (the game loads the one next to enshrouded.exe).
     $native = (Get-Content (Join-Path $root "release\native.json") -Raw).Replace('@VERSION@', $ver)
-    [System.IO.File]::WriteAllText((Join-Path $mod "native.json"), $native, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $mod "native.json"), $native, $utf8)
     Copy-Item (Join-Path $root "target\release\vulkan_1.dll") (Join-Path $mod "vulkan-1.dll")
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     # contents at the zip root (extract straight into the game folder); entry names with "/"

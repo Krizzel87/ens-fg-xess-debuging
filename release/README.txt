@@ -1,4 +1,4 @@
-EnshroudedFrameGen 1.2.5
+EnshroudedFrameGen @VERSION@
 ========================
 https://github.com/david-dorner/ens-fg
 
@@ -98,8 +98,10 @@ Change them in Mods\EnshroudedFrameGen\ens-fg.ini (fg_hotkey, overlay_hotkey; he
 virtual-key codes, e.g. 79 = F10). With Shift, Ctrl or Alt held they do nothing.
 
 Latency: while frame generation is on, NVIDIA Reflex is always on, so the game's Reflex
-setting only offers On and On + Boost then; the game's FPS limit still applies. With frame
-generation off, the setting works as usual. On game versions without that setting the mod
+setting only offers On and On + Boost then; the game's FPS limit still applies. XeSS FG uses
+Intel's XeLL instead of Reflex and has its own "XeLL Frame Limit" row. With frame
+generation off, the setting works as usual (after XeSS FG: from the next start of the game
+or once DLSS FG or FSR FG was used; the FPS limit applies). On game versions without that setting the mod
 switches Reflex on by itself.
 fg_reflex=0 in ens-fg.ini keeps the mod away from Reflex.
 
@@ -140,6 +142,8 @@ picture stands still for a moment then. It uses the same MFGUnlocker.dll, also o
 loads it when the row is On and XeSS FG is selected.
   * If a mode does not show all its frames, XeSS FG goes back to 2x until you switch the row off and on.
   * If the game crashes with it, the row is Off at the next start.
+  * RTX 20 / 30 / 40: after a crash with the DLSS FG Unlocker this row is missing until "DLSS FG
+    Unlocker" is set to On and the game is restarted.
 
 
 Settings file
@@ -149,6 +153,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
   enabled=0           the whole mod off (the game runs as without it)
   fsr=0               no FSR FG; the AMD DLLs are never loaded
   xess_fg_unlocker=0  XeSS FG stays at 2x on GeForce RTX
+  xess=0              no XeSS FG; its DLLs are never loaded
   dlssg=0             no DLSS FG
   mfg_unlocker=0      never load the DLSS FG Unlocker (RTX 20 / 30 / 40)
   dlss_preset_menu=0  no DLSS Preset row; DLSS is left untouched
@@ -159,7 +164,7 @@ comment above it. The menu and hotkeys write to it. Useful ones:
 Uninstall
 ---------
 Delete the folder Mods\EnshroudedFrameGen and vulkan-1.dll next to enshrouded.exe (and the
-folder MFG-Unlocker there, on RTX 20 / 30 / 40).
+folder MFG-Unlocker there, if it exists).
 With Kiln: remove the mod in the Kiln launcher.
 (Without the folder the leftover vulkan-1.dll only passes everything on to Windows'
 Vulkan loader and writes nothing.)
@@ -168,8 +173,8 @@ Vulkan loader and writes nothing.)
 Troubleshooting
 ---------------
   * Logs: Mods\EnshroudedFrameGen\ens-fg.log (the mod) and sl.log (NVIDIA Streamline);
-    with Kiln, in the mod's folder in Kiln's library. On RTX 20 / 30 / 40 the
-    unlocker writes its own log into the folder MFG-Unlocker next to enshrouded.exe.
+    with Kiln, in the mod's folder in Kiln's library. An unlocker that was
+    loaded writes its own log into the folder MFG-Unlocker next to enshrouded.exe.
   * If anything the mod needs is missing or fails to start, it turns itself off and the
     game runs as without it.
   * Crash guard: if two sessions in a row ended within 15 seconds of the game starting its
@@ -178,7 +183,9 @@ Troubleshooting
     (ignore_crash_guard=1 disables this).
   * Other mods: the mod works next to mods that hook the same game code (it calls through
     them) and logs them in ens-fg.log ("chained after another mod's hook", "HOOK WATCH:").
-  * DLSS Swapper: a DLSS DLL swapped in the game folder is used from the next start.
+  * DLSS Swapper: a DLSS DLL swapped in the game folder is used from the next start and
+    stays in use after updates of this mod, also when the original is put back or a game update
+    replaced it. For the mod's DLSS: delete ngx-sync.txt in the mod folder, extract the zip again.
   * Game updates: the mod finds the game code it hooks by byte signatures. If an update
     changes that code, the affected feature (menu rows, frame generation, DLSS Preset)
     stays off and ens-fg.log says which one; the game itself keeps working.
@@ -190,10 +197,9 @@ Troubleshooting
     If the companion loaded, check its RTXMFG-*.log for adapter verification, provider
     acceptance and startup admission, and check whether Streamline's
     slIsFeatureSupported result was 0. Do not force the menu or GPU name.
-  * RTX 30 option turned itself off: ens-fg.log should have "MFG: runtime verification
-    failed" with the last frames_presented value. Keep ens-fg.log, sl.log and the
-    RTXMFG logs. F10 can request it again only after a new game start; the failed
-    session stays locked to avoid repeatedly creating a non-working feature.
+  * RTX 20 / 30: DLSS FG turned itself off: ens-fg.log has a line "MFG: 2x did not work"
+    with the last count. To try again, set "DLSS FG Unlocker" to Off and then to On, no
+    restart needed. For a report keep ens-fg.log, sl.log and the RTXMFG logs.
 
 
 Credits / licenses

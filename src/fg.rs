@@ -25,7 +25,7 @@ pub mod fsr;
 mod gpu;
 mod hud;
 pub mod realsc;
-mod reflex;
+pub(crate) mod reflex;
 pub mod overlay;
 mod uikeep;
 #[cfg(feature = "testhooks")]
@@ -39,6 +39,7 @@ pub struct FgCfg {
     pub start_backend: u32,
     /// DLSS FG multiplier at start: 2..6
     pub start_mult: u32,
+    pub dlssg: bool,
     /// FSR frame generation may be offered (extra queues, AMD DLLs)
     pub fsr: bool,
     pub tag_copy: bool,
@@ -50,6 +51,7 @@ pub struct FgCfg {
     /// the game's Reflex setting was Off before frame generation switched it On
     pub reflex_was_off: bool,
     pub xess_limit: u32,
+    pub xess: bool,
     /// FPS overlay shown at start / its toggle key
     pub overlay: bool,
     pub overlay_hotkey: i32,
@@ -64,7 +66,11 @@ pub struct FgCfg {
 }
 pub static CFG: OnceLock<FgCfg> = OnceLock::new();
 fn cfg() -> &'static FgCfg {
-    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
+    CFG.get_or_init(|| FgCfg { enabled: false, hotkey: 0x79, start_backend: 0, start_mult: 2, dlssg: true, fsr: false, tag_copy: false, cam_delay: false, reflex: true, vsync_before: 0, reflex_was_off: false, xess: false, xess_limit: 0, overlay: false, overlay_hotkey: 0x78, hud_tags: true, test_pause: false, test_cycle: 0, test_toggle: 0 })
+}
+/// `xess=0` in the ini: ensxefg_bridge.dll and Intel's DLLs are not loaded.
+pub fn xess_allowed() -> bool {
+    cfg().xess
 }
 pub fn test_pause() -> bool {
     cfg().test_pause
@@ -91,6 +97,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         hotkey,
         start_backend,
         start_mult: mode.unwrap_or(2).max(2),
+        dlssg: b("dlssg", true),
         fsr: b("fsr", true),
         tag_copy: b("fg_tag_copy", false),
         cam_delay: b("fg_cam_delay", false),
@@ -98,6 +105,7 @@ pub fn read_fg_cfg(txt: &str) -> FgCfg {
         vsync_before: get("fg_vsync_before").and_then(|v| v.parse().ok()).filter(|v| *v <= 2).unwrap_or(0),
         reflex_was_off: b("fg_reflex_was_off", false),
         // checked (and reported) by the bridge, which accepts 0 or 20..1000
+        xess: b("xess", true),
         xess_limit: get("xefg_limit").and_then(|v| v.parse().ok()).unwrap_or(0),
         overlay: b("overlay", false),
         overlay_hotkey: key("overlay_hotkey", 0x78),
@@ -389,6 +397,8 @@ struct Frame {
     releasing: bool,
     /// Streamline refused "off": not sent again before this frame
     off_retry_at: u64,
+    /// ... or "on" / other flags
+    on_retry_at: u64,
     /// effective_backend() at the last present
     seen_backend: u32,
     caps_done: bool,
@@ -428,17 +438,17 @@ fn swap_format() -> u32 {
 }
 
 fn with_frame<R>(f: impl FnOnce(&mut Frame, &Sl) -> R) -> Option<R> {
+    with_any_frame(|fr, s| (!fr.dead).then(|| f(fr, s))).flatten()
+}
+/// Also after frame generation was given up for this session (`Frame::dead`).
+fn with_any_frame<R>(f: impl FnOnce(&mut Frame, &Sl) -> R) -> Option<R> {
     let s = sl()?;
     let mut g = FRAME.lock().ok()?;
     // Streamline may have been shut down while this thread waited for the lock
     if SL_DOWN.load(SeqCst) {
         return None;
     }
-    let fr = g.get_or_insert_with(Frame::default);
-    if fr.dead {
-        return None;
-    }
-    Some(f(fr, s))
+    Some(f(g.get_or_insert_with(Frame::default), s))
 }
 
 fn ensure_token(fr: &mut Frame, s: &Sl) -> bool {
@@ -464,9 +474,16 @@ fn note_err(fr: &mut Frame, what: &str, r: i32) {
     if fr.errors <= 20 || fr.errors % 100 == 0 {
         log(&format!("FG: {what} failed -> sl::Result {r} (error #{})", fr.errors));
     }
+    give_up_if_hopeless(fr);
+}
+/// `Frame::dead` for those without the lock: DLSS FG and FSR FG are not offered any more (XeSS FG
+/// needs nothing from Streamline).
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+fn give_up_if_hopeless(fr: &mut Frame) {
     if fr.errors >= MAX_ERRORS && !fr.dead {
         fr.dead = true;
-        log("FG: too many Streamline errors -> frame generation switched off for this session (game continues normally)");
+        GAVE_UP.store(true, SeqCst);
+        log("FG: too many Streamline errors -> DLSS FG and FSR FG switched off for this session (game continues normally)");
         set_mode_raw(fr, 0, false);
     }
 }
@@ -551,6 +568,7 @@ fn set_mode_raw(fr: &mut Frame, frames: u32, keep: bool) {
         if !ok {
             fr.off_retry_at = fr.n + 60;
             fr.errors += 10;
+            give_up_if_hopeless(fr);
         }
     } else if ok {
         fr.kept = false;
@@ -568,7 +586,9 @@ fn set_mode_raw(fr: &mut Frame, frames: u32, keep: bool) {
         }
     } else if on {
         mfg::unmark();
+        fr.on_retry_at = fr.n + 60;
         fr.errors += 10;
+        give_up_if_hopeless(fr);
     }
 }
 
@@ -714,7 +734,10 @@ fn query_caps(s: &Sl) {
     if mfg::active() {
         log(&format!("FG: MFG-Unlocker companion: {}", mfg::status()));
     }
-    let supported = if f != 0 && pd != 0 {
+    let supported = if s.dlssg_set.is_none() {
+        log("FG: the DLSS FG plugin is not loaded (dlssg=0 in ens-fg.ini, or it failed)");
+        false
+    } else if f != 0 && pd != 0 {
         type F = unsafe extern "C" fn(u32, *const AdapterInfo) -> i32;
         let ai = AdapterInfo { b: base(G_ADAPTER, 1), luid: 0, luid_size: 0, vk_physical_device: pd };
         // SAFETY: documented sl.interposer export; struct outlives the call.
@@ -744,7 +767,7 @@ fn query_caps(s: &Sl) {
     if !supported {
         if mfg::active() {
             log("FG: Streamline still reports DLSS Frame Generation unsupported after the MFG-Unlocker companion loaded -> option locked; check the MFG-Unlocker adapter, startup and provider log lines");
-        } else {
+        } else if s.dlssg_set.is_some() {
             log("FG: this GPU/driver does not support DLSS Frame Generation (needs GeForce RTX 40 series or newer, or RTX 20 / 30 with MFG-Unlocker loaded) -> option locked");
         }
     }
@@ -816,11 +839,16 @@ pub fn requested_backend() -> u32 {
     }
 }
 /// DLSS FG is possible on this GPU / FSR FG is possible in this session.
+/// DLSS FG is not offered for a reason that has nothing to do with the graphics card: dlssg=0, or
+/// Streamline failed too often.
+pub fn dlss_switched_off() -> bool {
+    !cfg().dlssg || GAVE_UP.load(Relaxed)
+}
 pub fn dlss_available() -> bool {
-    enabled() && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked()
+    enabled() && !GAVE_UP.load(Relaxed) && CAP_SUPPORTED.load(Relaxed) == 1 && !mfg::locked()
 }
 pub fn fsr_available() -> bool {
-    enabled() && cfg().fsr && fsr::available()
+    enabled() && !GAVE_UP.load(Relaxed) && cfg().fsr && fsr::available()
 }
 /// The requested backend if this GPU / session can do it, otherwise 0 (off).
 pub fn effective_backend() -> u32 {
@@ -874,7 +902,9 @@ fn hotkeys() {
         0 => cfg().start_backend,
         b => b,
     };
-    match [last, 1, 2, XESS].into_iter().find(|b| offered(*b)) {
+    // XeSS FG chosen, but switched off before its first swap-chain: nobody has asked yet if it works
+    let untried = |b: u32| b == XESS && last == XESS && enabled() && crate::xefg::untried();
+    match [last, 1, 2, XESS].into_iter().find(|b| offered(*b) || untried(*b)) {
         None => log("FG: hotkey ignored: no frame generation available on this graphics card / session"),
         Some(1) if crate::game::game_vsync() == Some(true) => {
             log("FG: hotkey ignored: VSync is on in the game settings (turn it off, or pick DLSS FG in the menu, which does that)")
@@ -974,7 +1004,7 @@ static REFLEX_WAS_OFF: OnceLock<AtomicBool> = OnceLock::new();
 /// 0 Off, 1 On, 2 On + Boost).
 pub fn reflex_row(cur: u32) -> ReflexRow {
     let was_off = REFLEX_WAS_OFF.get_or_init(|| AtomicBool::new(cfg().reflex_was_off));
-    if enabled() && cfg().reflex && matches!(effective_backend(), 1 | 2) {
+    if enabled() && cfg().reflex && effective_backend() != 0 {
         if cur == 0 && !was_off.swap(true, SeqCst) {
             log("FG: Reflex was off -> switched on while frame generation is on (restored when it is Off)");
             set_ini("fg_reflex_was_off", "1", "# the game's Reflex was off before frame generation switched it on (restored automatically)");
@@ -1060,7 +1090,13 @@ fn hotkey_down(vk: i32) -> bool {
 }
 
 fn pre_present() {
-    with_frame(|fr, s| {
+    hotkeys();
+    let running = with_frame(|fr, s| {
+        #[cfg(feature = "testhooks")]
+        if fr.n == 300 && std::env::var_os("ENS_GIVE_UP").is_some() {
+            fr.errors = MAX_ERRORS;
+            give_up_if_hopeless(fr);
+        }
         reflex::sync(s);
         if !ensure_token(fr, s) {
             return;
@@ -1085,7 +1121,7 @@ fn pre_present() {
         if let Some(inp) = queued {
             if fsr::active() {
                 fsr_stash(fr, &inp);
-            } else {
+            } else if s.dlssg_set.is_some() {
                 submit(fr, s, &inp, 0, "upscaler hook");
             }
         }
@@ -1103,7 +1139,6 @@ fn pre_present() {
             fr.caps_done = true;
             query_caps(s);
         }
-        hotkeys();
         // Streamline's count resets on every query: asked once per frame for all who need it
         let checking = fr.cur_frames > 0 && mfg::checking();
         let presented = if fr.cur_frames > 0 && (checking || overlay::visible()) { frames_presented(s) } else { None };
@@ -1157,12 +1192,12 @@ fn pre_present() {
         fsr::set_generate(fsr_on);
         diag::state(should > 0 || fsr_on, !fr.dead && (want > 0 || (backend == 2 && fsr::active())), miss.as_ref(), fr.resume_wait, (backend != 2).then_some(fr.kept));
         if let Some((frames, keep)) = mode_change(fr.cur_frames, fr.kept, want, should) {
-            if frames > 0 || fr.n >= fr.off_retry_at {
+            if fr.n >= if frames > 0 { fr.on_retry_at } else { fr.off_retry_at } {
                 set_mode_raw(fr, frames, keep);
             }
         }
         // menu detection needs the UI buffer: the flags follow whether it is tagged
-        if fr.cur_frames > 0 && wanted_flags(fr, fr.cur_frames) != fr.sent_flags {
+        if fr.cur_frames > 0 && fr.n >= fr.on_retry_at && wanted_flags(fr, fr.cur_frames) != fr.sent_flags {
             let n = fr.cur_frames;
             set_mode_raw(fr, n, true);
         }
@@ -1195,6 +1230,15 @@ fn pre_present() {
         uikeep::set_on(fr.cur_frames > 0);
         marker(fr, s, PCL_PRESENT_START);
     });
+    if running.is_none() {
+        // given up: only what does not need Streamline goes on
+        uikeep::set_on(false);
+        fsr::set_generate(false);
+        if overlay::visible() {
+            overlay::on_frame(None);
+        }
+        with_any_frame(|_, s| reflex::sync(s)); // the game gets its own Reflex back
+    }
 }
 
 fn post_present() {
@@ -1550,7 +1594,8 @@ pub fn wrap(name: &str, r: Pfn) -> Pfn {
 }
 
 fn wrap_fg(name: &str, r: Pfn) -> Pfn {
-    if r == 0 || !cfg().enabled || SL_MODULE.load(Relaxed) == 0 {
+    // frame_generation=0: only the orderly end (crash guard, slShutdown) is still needed
+    if r == 0 || !(cfg().enabled || name == "vkDestroyDevice") || SL_MODULE.load(Relaxed) == 0 {
         return r;
     }
     if crate::in_own_module(r) {
@@ -1612,7 +1657,7 @@ static SL_DOWN: AtomicBool = AtomicBool::new(false);
 /// unloads it, long after the device is gone, and the driver crashes on every exit.
 fn shutdown_streamline(dev: usize) {
     // only for the device the game renders with (the one it made swap-chains on)
-    if dev != crate::DEVICE.load(SeqCst) || SWAP_FMT.load(SeqCst) == 0 {
+    if dev != crate::DEVICE.load(SeqCst) || cfg().enabled && SWAP_FMT.load(SeqCst) == 0 {
         return;
     }
     let f = proc(SL_MODULE.load(SeqCst) as HMODULE, "slShutdown");
@@ -2156,6 +2201,7 @@ unsafe extern "system" fn w_destroy_image(dev: usize, img: u64, alloc: *const c_
         for i in 0..2 {
             let _ = WATCH[i].compare_exchange(img, 0, Relaxed, Relaxed);
         }
+        crate::xefg::forget_image(img);
     });
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
     // SAFETY: Streamline's vkDestroyImage, original arguments.
@@ -2597,7 +2643,7 @@ fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u64, w: u32, 
     uikeep::note_hud(hudless.view, hudless.layout, ui_view, w, h);
     let ui_info = if ui_img == 0 { None } else { IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ui_img).copied())) };
     with_frame(|fr, s| {
-        if !ensure_token(fr, s) {
+        if s.dlssg_set.is_none() || !ensure_token(fr, s) {
             return;
         }
         let res = |img: u64, view: u64, state: u32, fmt: u32, usage: u32, flags: u32| Resource {

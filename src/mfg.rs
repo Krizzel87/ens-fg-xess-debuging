@@ -241,6 +241,10 @@ pub fn toggle() -> Option<Toggle> {
     if !MAY_LOAD.load(Relaxed) || !crate::gpu::unlocker_wanted() || !*PRESENT.get_or_init(|| dirs().1.join("MFGUnlocker.dll").is_file()) {
         return None;
     }
+    // not loaded on purpose (dlssg=0); after a crash the row stays: it lifts the hold-back
+    if STATE.load(Acquire) == STATE_DISABLED && !HELD_BACK.load(Relaxed) {
+        return None;
+    }
     toggle_for(crate::gpu::game_family(), SWITCH.load(Relaxed), HELD_BACK.load(Relaxed), active(), RUNTIME_BLOCKED.load(Acquire))
 }
 fn toggle_for(family: Family, on: bool, held_back: bool, active: bool, blocked: bool) -> Option<Toggle> {
@@ -299,7 +303,8 @@ fn mark(on: bool) {
 }
 /// This many generated frames still have to be seen working (with the companion only).
 pub fn unverified(generated_frames: u32) -> bool {
-    generated_frames > 0 && route().is_some() && generated_frames + 1 > VERIFIED.load(Acquire)
+    // loaded late for XeSS FG it does nothing for DLSS FG: nothing to check
+    generated_frames > 0 && active() && route().is_some() && generated_frames + 1 > VERIFIED.load(Acquire)
 }
 /// Right before Streamline gets options with generated frames.
 pub fn before_options(generated_frames: u32) {
@@ -479,7 +484,7 @@ pub fn checking() -> bool {
 /// count, unless this multiplier (or a higher one) was already seen working.
 pub fn options_accepted(generated_frames: u32) {
     let expected = generated_frames.saturating_add(1).max(2);
-    if route().is_none() {
+    if !active() || route().is_none() {
         return;
     }
     if expected <= VERIFIED.load(Acquire) {

@@ -71,8 +71,9 @@ typedef struct EnsxFrame {
     uint32_t interpolated;                /* im Menue gewaehlte Zwischenbilder, 0 = unveraendert */
 } EnsxFrame;
 
-/* 1 = out ist gefuellt, 0 = fuer dieses Bild gibt es keine Daten (Menue, Laden). */
-typedef int (*EnsxFrameFn)(uint32_t swapWidth, uint32_t swapHeight, EnsxFrame* out);
+/* 1 = out ist gefuellt, 0 = fuer dieses Bild gibt es keine Daten (Menue, Laden).
+   `queue` = the one the game presents on. */
+typedef int (*EnsxFrameFn)(VkQueue queue, uint32_t swapWidth, uint32_t swapHeight, EnsxFrame* out);
 
 typedef struct EnsxInit {
     uint32_t                  size;       /* sizeof(EnsxInit) and sizeof(EnsxFrame) of the caller: */
@@ -82,7 +83,7 @@ typedef struct EnsxInit {
     VkDevice                  device;
     PFN_vkGetInstanceProcAddr gipa;
     void (*log)(const char* line);
-    VkQueue                   acquireQueue;  // eigene Queue der Mod, sonst 0
+    VkQueue                   acquireQueue;  // the mod's own; 0 = there is none, the game's is shared
     EnsxFrameFn frame;                /* NULL = keine Frame Generation */
     /* Neue Swapchain mit den Bildern, die das Spiel bekommt. */
     void (*swapchain)(uint32_t width, uint32_t height, VkFormat, VkColorSpaceKHR,
@@ -112,7 +113,8 @@ ENSXEFG_API int   ensx_last_shown(void);
 // XeLL-Limit in ausgegebenen Bildern je Sekunde (0 = keins, sonst 20 bis 1000); jederzeit aenderbar.
 ENSXEFG_API void  ensx_set_limit(uint32_t fps);
 // MFGUnlocker.dll (HMODULE), loaded and ready: more than one generated image per frame on GeForce RTX.
-// It is started when the next XeSS FG swap-chain is made; any thread.
+// It is started when the next XeSS FG swap-chain is made; any thread. NULL: taken back, if it was not
+// started yet.
 ENSXEFG_API void  ensx_offer_unlocker(void* module);
 // 0 = not offered, 1 = waits for the next swap-chain, 2 = in use, -1 = it does not work here
 ENSXEFG_API int   ensx_unlocker_state(void);

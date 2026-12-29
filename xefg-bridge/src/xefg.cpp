@@ -72,6 +72,7 @@ struct Xefg::Impl {
     uint32_t tagged{};        // Bilder mit Daten in Folge
     bool enabled{};
     bool ready{};
+    std::atomic<bool> broken{};
     int lastResult{};
     std::atomic<int> errors{};  // game thread and present thread
     uint64_t rendered{}, output{}, withData{}, withHud{};
@@ -150,6 +151,10 @@ std::shared_ptr<Xefg> Xefg::create(ID3D12Device* device, uint32_t interpolated, 
     return x;
 }
 
+// xefg_swapchain.h on xefgSwapChainSetNumInterpolatedFrames: after any error but this one XeSS FG has
+// switched itself off and the swap-chain has to be made anew.
+static bool fatal(int r) { return r < 0 && r != XEFG_SWAPCHAIN_RESULT_ERROR_INVALID_ARGUMENT; }
+
 uint32_t Xefg::maxInterpolated() const { return p->maxInterpolated; }
 
 Xefg::~Xefg() {
@@ -172,6 +177,7 @@ bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
     if (r < 0 || !*out) { say(s.log, "XeFG-Swapchain abholen -> %d", r); return false; }
     const int nr = s.xefgSwapChainSetNumInterpolatedFrames(s.fg, s.interpolated);
     s.check("xefgSwapChainSetNumInterpolatedFrames", nr);
+    s.broken = fatal(nr);
     // By default XeSS FG interpolates the HUD and menus with the scene (ghosting in menus) and only
     // looks at the HUD-less image. With composition it generates from the HUD-less image and puts
     // the UI of the rendered frame on top.
@@ -188,6 +194,8 @@ bool Xefg::init(ID3D12CommandQueue* queue, IDXGIFactory2* factory, HWND hwnd,
     s.marker(XELL_SIMULATION_START);
     return true;
 }
+
+bool Xefg::broken() const { return p->broken; }
 
 uint32_t Xefg::limit() const { return p->limit; }
 
@@ -245,6 +253,7 @@ void Xefg::beforePresent(uint32_t id, const EnsxFrame* frame, ID3D12Resource* de
         const int r = s.xefgSwapChainSetNumInterpolatedFrames(s.fg, wanted);
         say(s.log, "Zwischenbilder je Bild: %u (rc %d)", wanted, r);
         s.interpolated = wanted;  // auch nach Fehler: nicht jedes Bild neu versuchen
+        if (fatal(r)) s.broken = true;
     }
     bool ok = frame && depth && motion;
     if (ok) {

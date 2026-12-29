@@ -636,7 +636,9 @@ pub fn want_chain(backend: u32) -> bool {
     match backend {
         2 => can_make_chain(),
         1 => false,
-        _ => active(), // off: keep whatever exists
+        // off: keep whatever exists, unless the mod has given up (then the game gets its own
+        // Reflex back, which cannot work on this swap-chain)
+        _ => active() && !super::GAVE_UP.load(Relaxed),
     }
 }
 pub fn set_generate(on: bool) {
@@ -655,15 +657,26 @@ pub struct QueuePlan {
     pub ci: Vec<u64>,
     _infos: Vec<u64>,
     _prios: Vec<Vec<f32>>,
-    present: (u32, u32),
+    /// None: FSR FG is not possible, only XeSS FG needs the other one
+    present: Option<(u32, u32)>,
     acquire: (u32, u32),
 }
 
-/// Adds a present queue and an image-acquire queue to the game's device create info. None =
-/// leave the create info as it is (FSR then stays unavailable).
+/// Adds a present queue (FSR FG) and an image-acquire queue (FSR FG, XeSS FG) to the game's device
+/// create info. None = leave the create info as it is (FSR then stays unavailable, and XeSS FG
+/// shares a queue with the game).
 pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
-    if !super::cfg().fsr || FILES.iter().any(|f| !dirs().1.join(f).exists()) {
-        log("FSR: not offered (fsr=0 or FidelityFX DLLs missing) -> no extra queues");
+    #[cfg(feature = "testhooks")]
+    if std::env::var_os("ENS_NO_QUEUES").is_some() {
+        return None;
+    }
+    let fsr = if !super::cfg().fsr || FILES.iter().any(|f| !dirs().1.join(f).exists()) {
+        log("FSR: not offered (fsr=0 or FidelityFX DLLs missing)");
+        false
+    } else {
+        true
+    };
+    if !fsr && !crate::xefg::installed() {
         return None;
     }
     let s = sys()?;
@@ -720,10 +733,25 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     log(&format!("FSR: queue families: {}", desc.join(", ")));
     let pick = |spare: &Vec<i64>, want: &dyn Fn(u32, bool) -> bool| (0..fams.len()).find(|&f| spare[f] >= 1 && want(fams[f].0, fams[f].2));
     // present: a graphics family that can present, else a compute family that can present
-    let present = pick(&spare, &|fl, p| p && fl & 1 != 0).or_else(|| pick(&spare, &|fl, p| p && fl & 2 != 0))?;
-    spare[present] -= 1;
+    let find_present = || pick(&spare, &|fl, p| p && fl & 1 != 0).or_else(|| pick(&spare, &|fl, p| p && fl & 2 != 0));
+    let mut present = if fsr { find_present() } else { None };
+    if let Some(p) = present {
+        spare[p] -= 1;
+    }
     // image acquire: no capability needed; prefer a family the game does not render on
-    let acquire = pick(&spare, &|fl, _| fl & 1 == 0 && fl & 2 != 0).or_else(|| pick(&spare, &|fl, _| fl & 3 == 0 && fl & 4 != 0)).or_else(|| pick(&spare, &|_, _| true))?;
+    let acquire = pick(&spare, &|fl, _| fl & 1 == 0 && fl & 2 != 0).or_else(|| pick(&spare, &|fl, _| fl & 3 == 0 && fl & 4 != 0)).or_else(|| pick(&spare, &|_, _| true));
+    let acquire = match (acquire, present) {
+        (Some(a), _) => a,
+        // one spare queue in all: FSR FG needs two, XeSS FG one
+        (None, Some(p)) if crate::xefg::installed() => {
+            present = None;
+            p
+        }
+        _ => {
+            log("FSR: no spare queues on this graphics card -> FSR FG not offered");
+            return None;
+        }
+    };
     // build the new queue create infos: add to the family's flags==0 entry, or append one
     let mut prios: Vec<Vec<f32>> = Vec::new();
     let mut infos: Vec<[u8; 0x28]> = entries.clone();
@@ -757,7 +785,10 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
             }
         }
     };
-    let pi = index_of(present as u32, &mut infos, &mut prios)?;
+    let present = match present {
+        Some(p) => Some((p as u32, index_of(p as u32, &mut infos, &mut prios)?)),
+        None => None,
+    };
     let ai = index_of(acquire as u32, &mut infos, &mut prios)?;
     // u64 storage keeps the 8-byte alignment Vulkan expects
     let mut ib = vec![0u64; infos.len() * 5];
@@ -770,8 +801,8 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     // queueCreateInfoCount @0x14 (high half of word 2), pQueueCreateInfos @0x18 (word 3)
     new_ci[2] = (new_ci[2] & 0xffff_ffff) | ((infos.len() as u64) << 32);
     new_ci[3] = ib.as_ptr() as u64;
-    log(&format!("FSR: adding queues for the FidelityFX swap-chain: present = family {present} #{pi}, image acquire = family {acquire} #{ai}"));
-    Some(QueuePlan { ci: new_ci, _infos: ib, _prios: prios, present: (present as u32, pi), acquire: (acquire as u32, ai) })
+    log(&format!("FSR: adding queues (family, number): present {present:?}, image acquire ({acquire}, {ai})"));
+    Some(QueuePlan { ci: new_ci, _infos: ib, _prios: prios, present, acquire: (acquire as u32, ai) })
 }
 
 /// Our own image-acquire queue (0 = none). Unused by FSR while XeFG output is on.
@@ -779,7 +810,7 @@ pub fn acquire_queue() -> usize {
     ACQ_Q.load(SeqCst)
 }
 
-/// After the device was created with the plan: fetch our two queues.
+/// After the device was created with the plan: fetch our queues.
 pub fn device_created(dev: usize, plan: &QueuePlan) {
     let gq = crate::sys_gdpa(dev, c"vkGetDeviceQueue".as_ptr());
     if gq == 0 {
@@ -787,14 +818,19 @@ pub fn device_created(dev: usize, plan: &QueuePlan) {
     }
     let mut p = 0usize;
     let mut a = 0usize;
-    vk!(gq, fn(usize, u32, u32, *mut usize), dev, plan.present.0, plan.present.1, &mut p);
+    if let Some((family, index)) = plan.present {
+        vk!(gq, fn(usize, u32, u32, *mut usize), dev, family, index, &mut p);
+    }
     vk!(gq, fn(usize, u32, u32, *mut usize), dev, plan.acquire.0, plan.acquire.1, &mut a);
-    log(&format!("FSR: extra queues: present {p:#x} (family {}), image acquire {a:#x} (family {})", plan.present.0, plan.acquire.0));
-    if p != 0 && a != 0 && p != a {
-        PRESENT_FAM.store(plan.present.0, SeqCst);
-        ACQ_FAM.store(plan.acquire.0, SeqCst);
+    log(&format!("FSR: extra queues: present {p:#x} {:?}, image acquire {a:#x} {:?}", plan.present, plan.acquire));
+    if a == 0 || p == a {
+        return;
+    }
+    ACQ_FAM.store(plan.acquire.0, SeqCst);
+    ACQ_Q.store(a, SeqCst);
+    if let Some((family, _)) = plan.present.filter(|_| p != 0) {
+        PRESENT_FAM.store(family, SeqCst);
         PRESENT_Q.store(p, SeqCst);
-        ACQ_Q.store(a, SeqCst);
     }
 }
 

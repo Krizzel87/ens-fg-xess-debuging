@@ -73,6 +73,8 @@ selected on a GeForce RTX) MFG-Unlocker raises that to five. `src/xess_unlock.rs
 4. Each multiplier is watched: 120 of at most 900 frames must show all images, else 2x for the rest
    of the session, or until the row is switched off and on.
 
+After a crash with it on RTX 20 / 30 / 40 (table below) it is not loaded for XeSS FG either.
+
 The file `ens-fg.xess-unlocker-check` exists while something is being tried. Still there at the next
 start = the game died with it, and the row is switched off. When loading fails, XeSS FG stays at 2x.
 `mfg_unlocker=0` also covers this. On Intel Arc XeSS FG does 2x - 4x by itself; on AMD it stays at 2x.

@@ -24,9 +24,13 @@ std::atomic<int> g_state{None};
 }  // namespace
 
 void offer(void* module) {
-    if (!module) return;
-    HMODULE none = nullptr;
-    if (g_module.compare_exchange_strong(none, static_cast<HMODULE>(module))) g_state = Offered;
+    int none = None, offered = Offered;
+    if (!module) {
+        g_state.compare_exchange_strong(offered, None);
+        return;
+    }
+    g_module = static_cast<HMODULE>(module);  // always the same one
+    g_state.compare_exchange_strong(none, Offered);
 }
 
 State state() { return static_cast<State>(g_state.load()); }

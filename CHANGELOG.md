@@ -17,6 +17,12 @@ version plus every version committed since the previous release tag
 ### Fixed
 - DLSS FG: lists in the settings left traces when scrolling.
 - FSR FG: the game could crash when the window size changed.
+- `dlssg=0` in `ens-fg.ini` switched off all frame generation and the hotkeys, not only DLSS FG.
+- A DLSS version older than the mod's, chosen with DLSS Swapper, was replaced again by the next update
+  of this mod. (After this update: choose another version, start the game once, then choose yours again.)
+- With `frame_generation=0` or `dlssg=0`, quitting twice within 15 seconds of the start counted as crashes.
+- When NVIDIA Streamline refuses to switch DLSS FG on, it is asked once a second instead of every
+  frame. After too many errors the F9 / F10 keys and the game's own Reflex setting keep working.
 
 ## [1.2.5] - 2026-12-28
 

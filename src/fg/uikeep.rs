@@ -49,7 +49,8 @@ fn disable(why: &str) {
 pub fn set_on(on: bool) {
     #[cfg(feature = "testhooks")]
     let on = on && std::env::var_os("ENS_NO_UIKEEP").is_none();
-    let was = ON.swap(on && !DISABLED.load(Relaxed), SeqCst);
+    let on = on && !DISABLED.load(Relaxed);
+    let was = ON.swap(on, SeqCst);
     if !on {
         // paused or off for a while: give the video memory back
         static OFF: AtomicU32 = AtomicU32::new(0);
@@ -417,6 +418,9 @@ fn keep(queue: usize, info: *const c_void, n: u64) -> Option<()> {
     }
     let hdr = hud.ui_view != 0 && fmt == 64;
     if g.size(v, w, h, fmt, hdr).is_none() {
+        if g.w == 0 {
+            g.free_images(v); // the ones made before the one that failed; nothing uses them yet
+        }
         disable("no video memory for it");
         return None;
     }

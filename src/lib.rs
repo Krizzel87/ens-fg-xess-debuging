@@ -311,18 +311,19 @@ struct Cfg {
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 19] = [
+const INI_KEYS: [(&str, &str, &str); 20] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
     ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
     ("fg_mode", "2", "# frame generation multiplier for DLSS FG and XeSS FG: 2..6 = 2x..6x, as far as the graphics card can do it (set by the graphics menu)"),
-    ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
+    ("fsr", "1", "# fsr=0 never offers FSR frame generation (AMD FidelityFX DLLs not loaded)"),
+    ("xess", "1", "# xess=0 never offers XeSS frame generation (ensxefg_bridge.dll and Intel's DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
     ("overlay", "0", "# FPS overlay top-left: game fps / shown fps (1 = shown)"),
     ("overlay_hotkey", "78", "# FPS overlay key, hex virtual-key code (78 = F9)"),
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
-    ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
+    ("dlssg", "1", "# dlssg=0 never offers DLSS frame generation (its Streamline plugin is not loaded)"),
     ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40, or with xess_fg_unlocker=1) and hides its menu switches"),
     ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("xess_fg_unlocker", "0", "# EXPERIMENTAL XeSS FG Unlocker: 1 = offer XeSS FG 3x - 6x on GeForce RTX; needs mfg_unlocker=1 (set by the graphics menu)"),
@@ -508,6 +509,7 @@ const REQUIRED_FILES: [&str; 7] =
 /// A tool such as DLSS Swapper swaps the game's copy (also to an OLDER version, or back to the
 /// original): when the game's file changed since the last start (size or time, kept in
 /// ngx-sync.txt), the game's copy is used whatever its version, so the player's choice applies.
+/// An older one stays chosen (KEPT in ngx-sync.txt) when an update of this mod brings ours back.
 fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
     let record = fg.join("ngx-sync.txt");
     let before = std::fs::read_to_string(&record).unwrap_or_default();
@@ -518,14 +520,23 @@ fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
             continue;
         };
         let stamp = format!("{name} {} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0));
-        let known = before.lines().find(|l| l.starts_with(&format!("{name} ")));
-        let changed = known.is_some_and(|l| l.trim() != stamp);
+        const KEPT: &str = " chosen";
+        let known = before.lines().map(str::trim).find(|l| l.starts_with(&format!("{name} ")));
+        let changed = known.is_some_and(|l| l.trim_end_matches(KEPT) != stamp);
+        let kept = !changed && known.is_some_and(|l| l.ends_with(KEPT));
         let dst = fg.join(name);
         let (gv, ov) = (dlss::file_version(&src), dlss::file_version(&dst));
         // a change that could not be taken over (file in use, disk full) is seen again next time
-        let mut record_as = if changed && gv.is_none() { known.unwrap_or(&stamp).trim() } else { &stamp };
+        let chosen = format!("{stamp}{KEPT}");
+        let mut record_as = match known {
+            Some(k) if changed && gv.is_none() => k,
+            _ if kept || changed && (gv < ov || known.is_some_and(|l| l.ends_with(KEPT))) => &chosen,
+            _ => &stamp,
+        };
         let fmt = |v: Option<(u32, u32, u32, u32)>| v.map(|v| format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)).unwrap_or_else(|| "none".into());
-        if changed && gv.is_some() && gv != ov {
+        if kept && gv.is_some() && gv != ov {
+            log(&format!("{name}: the game's copy ({}) was chosen earlier (DLSS Swapper) -> using it instead of ours ({})", fmt(gv), fmt(ov)));
+        } else if changed && gv.is_some() && gv != ov {
             log(&format!("{name}: the game's copy changed since the last start (DLSS Swapper or a game update?) -> using it ({}) instead of ours ({})", fmt(gv), fmt(ov)));
         } else if dst.exists() && (gv.is_none() || gv <= ov) {
             log(&format!("{name}: using ours ({}), game has {}", fmt(ov), fmt(gv)));
@@ -539,7 +550,7 @@ fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
                 let _ = std::fs::remove_file(&tmp);
                 log(&format!("{name}: copy into the mod folder failed ({e})"));
                 if changed {
-                    record_as = known.unwrap_or(&stamp).trim();
+                    record_as = known.unwrap_or(&stamp);
                 }
             }
         }
@@ -611,9 +622,8 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
         mfg::streamline_failed();
         return Err(format!("slInit failed with sl::Result {r}"));
     }
-    if cfg.dlssg {
-        fg::SL_MODULE.store(m as usize, std::sync::atomic::Ordering::SeqCst);
-    }
+    // also with dlssg=0: FSR FG, XeSS FG and the menu need the wrappers, only DLSS FG is missing
+    fg::SL_MODULE.store(m as usize, std::sync::atomic::Ordering::SeqCst);
     Ok(State { sl_gipa, sl_gdpa })
 }
 
@@ -673,8 +683,10 @@ fn state() -> &'static State {
             }
             // after a session that ended early with MFG-Unlocker it is not loaded, so Streamline
             // (FSR FG, RTX 40's own 2x) is not given up because of it
-            xess_unlock::start(cfg.mfg_unlocker, cfg.xess_fg_unlocker);
+            let allowed = cfg.mfg_unlocker;
             cfg.mfg_unlocker = mfg::start(cfg.mfg_unlocker, cfg.dlss_fg_unlocker, unclean == 1 && guard_had_mfg(&sentinel));
+            // (that note is about the DLSS FG Unlocker: without its row nothing could lift it)
+            xess_unlock::start(if gpu::unlocker_wanted() { cfg.mfg_unlocker } else { allowed }, cfg.xess_fg_unlocker);
             let with_mfg = mfg::will_load(fg, cfg.dlssg && cfg.mfg_unlocker);
             let guard = format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\nmfg={}\r\n", with_mfg as u32);
             if with_mfg {

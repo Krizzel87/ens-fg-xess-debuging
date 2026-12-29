@@ -118,7 +118,9 @@ struct State {
     bool fgFailed{};   // XeFG does not work: Vulkan for the rest of the session
     uint32_t interpolated{1};  // for the next output: generated images per frame
     int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
-    bool dataFailed{}; // Tiefe/Bewegung nicht kopierbar
+    uint64_t dataRetryAt{};  // no memory for depth / motion: not tried again before this frame
+    int rebuilds{};    // outputs given up because XeSS FG broke down
+    uint32_t mostImages{UINT32_MAX};  // 1 after XeSS FG broke down twice: 2x may still work
 };
 
 // fuer ensx_state: ohne Sperre lesbar (ens-fg fragt auch aus dem frame-Aufruf heraus)
@@ -476,8 +478,11 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     if (s.presenter) {
         wait_presenter_idle();
         if (s.presenter->fg) s.presenter->fg->disable();
+        const bool broken = s.presenter->fg && s.presenter->fg->broken();
+        if (broken && ++s.rebuilds > 3) { logf("XeSS FG broke down again"); return false; }
+        if (broken && s.rebuilds == 2) { s.mostImages = 1; logf("XeSS FG broke down twice: 2x from now on"); }
         // MFG-Unlocker only works on XeSS FG contexts made after it started
-        if (s.presenter->hwnd != hwnd || ensx::unlocker::state() == ensx::unlocker::Offered) drop_presenter();
+        if (broken || s.presenter->hwnd != hwnd || ensx::unlocker::state() == ensx::unlocker::Offered) drop_presenter();
     }
     if (s.presenter) {
         RECT rc{};
@@ -512,7 +517,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         d.Flags = p->flags;
         ensx::unlocker::start(d3d, s.init.log);  // nothing to do unless it was offered
-        p->fg = ensx::Xefg::create(d3d, s.interpolated, s.init.log);
+        p->fg = ensx::Xefg::create(d3d, std::min(s.interpolated, s.mostImages), s.init.log);
         if (!p->fg || !p->fg->init(queue, factory.Get(), p->child, d, p->chain.ReleaseAndGetAddressOf())) {
             p->chain.Reset();
             return false;
@@ -526,7 +531,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         factory->MakeWindowAssociation(p->child, DXGI_MWA_NO_ALT_ENTER);
         s.presenter = std::move(p);
     }
-    g_maxInterpolated = s.presenter->fg ? static_cast<int>(s.presenter->fg->maxInterpolated()) : 0;
+    g_maxInterpolated = s.presenter->fg ? static_cast<int>(std::min<uint32_t>(s.presenter->fg->maxInterpolated(), s.mostImages)) : 0;
     g_state = 2;
     set_current(s.presenter->fg);
     HRESULT hr = s.presenter->chain->SetColorSpace1(space);
@@ -566,6 +571,20 @@ PFN_vkWaitForPresent2KHR n_waitPresent2;
 PFN_vkDestroyDevice n_destroyDevice;
 PFN_vkCreateImage n_createImage;
 PFN_vkQueueSubmit n_submit;
+PFN_vkQueueBindSparse n_bindSparse;
+
+// Without a queue of the mod's own, h_acquire submits to one of the game's, which the game cannot
+// know: its own submits, from any thread, have to wait for that. Taken last, after State::mx.
+std::mutex g_queueMx;
+std::atomic<bool> g_shareQueue{false};
+std::unique_lock<std::mutex> queue_lock() {
+    return g_shareQueue.load() && g_state.load() == 2 ? std::unique_lock<std::mutex>(g_queueMx) : std::unique_lock<std::mutex>();
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL h_bindSparse(VkQueue queue, uint32_t n, const VkBindSparseInfo* infos, VkFence fence) {
+    const auto l = queue_lock();
+    return n_bindSparse(queue, n, infos, fence);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmitInfo* infos, VkFence fence) {
     if (g_state.load() == 2) {
@@ -576,6 +595,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmi
         }
         if (fg) fg->gameSubmit();
     }
+    const auto l = queue_lock();
     return n_submit(queue, n, infos, fence);
 }
 
@@ -664,6 +684,7 @@ const char* create_xess(const VkSwapchainCreateInfoKHR* ci, HWND hwnd, DXGI_FORM
         free_swap(*sw);
         return "the output could not be made";
     }
+    s.dataRetryAt = 0;
     const uint64_t h = s.nextHandle++;
     logf("XeSS FG output: %ux%u, VkFormat %d, colour space %d, %u images, VSync %u",
          sw->width, sw->height, sw->format, ci->imageColorSpace, count, sw->interval);
@@ -797,6 +818,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.signalSemaphoreCount = semaphore ? 1 : 0;
             si.pSignalSemaphores = &semaphore;
+            const auto shared = queue_lock();
             VkResult r = s.vk.vkQueueSubmit(q, 1, &si, fence);
             if (r != VK_SUCCESS) return r;
             sw->next = (i + 1) % static_cast<uint32_t>(sw->slots.size());
@@ -945,10 +967,10 @@ void record_data(VkCommandBuffer cmd, Slot& t, const EnsxFrame& f, uint32_t fami
 }
 
 // Was von ens-fg kommt, pruefen und den Platz vorbereiten.
-bool fetch_data(const Swap& sw, Slot& t, EnsxFrame& f) {
+bool fetch_data(VkQueue queue, const Swap& sw, Slot& t, EnsxFrame& f) {
     State& s = S();
     // frame() auch nach einem Kopierfehler rufen: ens-fg zaehlt daran seine Bilder
-    if (!s.presenter->fg || !s.init.frame(sw.width, sw.height, &f) || s.dataFailed) return false;
+    if (!s.presenter->fg || !s.init.frame(queue, sw.width, sw.height, &f) || s.presented < s.dataRetryAt) return false;
     const bool depthOk = f.depthFormat == VK_FORMAT_D32_SFLOAT || f.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ||
                          f.depthFormat == VK_FORMAT_R32_SFLOAT;
     if (!depthOk || f.motionFormat != VK_FORMAT_R16G16_SFLOAT) {
@@ -970,8 +992,9 @@ bool fetch_data(const Swap& sw, Slot& t, EnsxFrame& f) {
         return false;
     }
     if (!make_data(t, f)) {
-        s.dataFailed = true;
-        logf("Tiefe/Bewegung nicht kopierbar: keine Zwischenbilder");
+        s.dataRetryAt = s.presented + 600;  // often only for a moment, while a map loads
+        static int n = 0;
+        if (n++ < 10) logf("no memory for depth / motion: no generated frames, next try in 600 frames");
         return false;
     }
     // Bild ohne HUD: nur wenn es zum Ausgabeformat passt. Jeden Wechsel ins Log, sonst fehlt es unbemerkt.
@@ -1095,7 +1118,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             s.lastPresentQueue = queue;
             const uint32_t i = info->pImageIndices[0];
             RECT rc{};
-            if (sw->retired || !s.presenter || i >= sw->slots.size())
+            if (sw->retired || !s.presenter || i >= sw->slots.size() || (s.presenter->fg && s.presenter->fg->broken()))
                 result = VK_ERROR_OUT_OF_DATE_KHR;
             else if (GetClientRect(sw->hwnd, &rc) && rc.right > 0 && rc.bottom > 0 &&
                      (rc.right != sw->clientW || rc.bottom != sw->clientH))
@@ -1109,7 +1132,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
 
             auto family = s.queues.find(queue);
             EnsxFrame frame{};
-            bool data = result == VK_SUCCESS && fetch_data(*sw, sw->slots[i], frame);
+            bool data = result == VK_SUCCESS && fetch_data(queue, *sw, sw->slots[i], frame);
             // nach fetch_data: ens-fg hat dort das Limit gesetzt. XeLL will dabei eine ruhende GPU.
             const uint32_t limit = g_limit.load();
             if (result == VK_SUCCESS && s.presenter->fg && s.presenter->fg->limit() != limit) {
@@ -1146,7 +1169,11 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             }
             auto fg = (result == VK_SUCCESS) ? s.presenter->fg : nullptr;
             if (fg) fg->submitBegin();
-            VkResult vr = s.vk.vkQueueSubmit(queue, 1, &si, presentFence);
+            VkResult vr;
+            {
+                const auto shared = queue_lock();
+                vr = s.vk.vkQueueSubmit(queue, 1, &si, presentFence);
+            }
             if (fg) fg->submitEnd();
             if (vr != VK_SUCCESS) {
                 logf("vkQueueSubmit beim Present -> %d", vr);
@@ -1264,6 +1291,7 @@ void ensx_present_init(const EnsxInit* init) {
     }
     s.init = *init;
     s.ready = true;
+    g_shareQueue = !init->acquireQueue;
     logf("XeSS FG bridge ready, acquire queue %s", init->acquireQueue ? "of the mod" : "of the game");
 }
 
@@ -1291,6 +1319,7 @@ void* ensx_hook(const char* name, void* next) {
     HOOK(vkDestroyDevice, n_destroyDevice, h_destroyDevice)
     HOOK(vkCreateImage, n_createImage, h_createImage)
     HOOK(vkQueueSubmit, n_submit, h_submit)
+    HOOK(vkQueueBindSparse, n_bindSparse, h_bindSparse)
 #undef HOOK
     return next;
 }

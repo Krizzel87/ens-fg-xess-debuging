@@ -11,7 +11,7 @@
 use super::*;
 use crate::gpu::Family;
 use crate::mfg::Toggle;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 /// `mfg_unlocker` in the ini: the DLL may be loaded at all.
 static MAY_LOAD: AtomicBool = AtomicBool::new(false);
@@ -93,19 +93,47 @@ fn fail(why: &str) {
     log(&format!("XeSS FG Unlocker: {why} -> XeSS FG stays at 2x"));
 }
 
+/// The loaded module, for good.
+static MODULE: AtomicUsize = AtomicUsize::new(0);
+
 /// Once per frame, whichever frame generation runs.
 pub fn tick() {
+    let phase = PHASE.load(Relaxed);
     if !SWITCH.load(Relaxed) {
+        if phase == HANDED && xefg::unlocker_state() == xefg::UNLOCKER_OFFERED {
+            xefg::offer_unlocker(0); // switched off before it was started
+        }
         return;
     }
-    match PHASE.load(Relaxed) {
+    if phase == HANDED {
+        if fg::effective_backend() != fg::XESS {
+            // nothing is being tried; `check` starts again when XeSS FG comes back
+            if MARKED.load(Relaxed) {
+                if let Ok(mut c) = CHECK.lock() {
+                    *c = (0, 0, 0);
+                }
+                mark(false);
+            }
+        } else {
+            if xefg::unlocker_state() == xefg::UNLOCKER_NONE {
+                xefg::offer_unlocker(MODULE.load(Relaxed)); // switched on again
+            }
+            if VERIFIED.load(Relaxed) == 0 && !LOWERED.load(Relaxed) {
+                mark(true);
+            }
+        }
+    }
+    match phase {
         IDLE if fg::effective_backend() == fg::XESS && possible() => {
             if PHASE.compare_exchange(IDLE, LOADING, SeqCst, SeqCst).is_ok() {
                 SINCE.store(ms_since_start() as u32, SeqCst);
                 mark(true);
                 let t = std::thread::Builder::new().name("ens-xess-unlock".into()).spawn(|| match catch_unwind(load) {
                     Ok(Ok(module)) => {
-                        xefg::offer_unlocker(module);
+                        MODULE.store(module, SeqCst);
+                        if SWITCH.load(SeqCst) {
+                            xefg::offer_unlocker(module);
+                        }
                         PHASE.store(HANDED, SeqCst);
                     }
                     Ok(Err(e)) => fail(&e),
@@ -201,6 +229,10 @@ pub fn check(mult: u32, shown: u32) {
             mark(false);
         }
         return;
+    }
+    if mult <= 2 && LOWERED.load(Relaxed) {
+        mark(false);
+        return; // not even 2x works: tried again when the switch is used
     }
     let Ok(mut c) = CHECK.lock() else { return };
     if c.0 != mult {

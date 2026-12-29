@@ -2,7 +2,7 @@
 //! XeSS FG only exists for Direct3D 12: while it is selected, the bridge gives the game swap-chain
 //! images of its own and shows them in the game's window through D3D12 (swapchain.cpp). Any other
 //! choice in the graphics menu gives the window back to Vulkan; both ways without a restart.
-//! `xefg_fg=0` in ens-fg.ini leaves the bridge out.
+//! `xess=0` in ens-fg.ini leaves the bridge out.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -23,7 +23,7 @@ struct BridgeInit {
     gipa: unsafe extern "system" fn(usize, *const c_char) -> crate::Pfn,
     log: unsafe extern "C" fn(*const c_char),
     acquire_queue: usize,
-    frame: unsafe extern "C" fn(u32, u32, *mut Frame) -> i32,
+    frame: unsafe extern "C" fn(usize, u32, u32, *mut Frame) -> i32,
     swapchain: unsafe extern "C" fn(u32, u32, u32, u32, *const u64, u32),
     wanted: unsafe extern "C" fn() -> i32,
     release: unsafe extern "C" fn(usize, u64, *const c_void),
@@ -100,11 +100,13 @@ fn last_shown() -> u32 {
 static OFFER_FN: AtomicUsize = AtomicUsize::new(0);
 static UNLOCKER_FN: AtomicUsize = AtomicUsize::new(0);
 pub const UNLOCKER_REFUSED: i32 = -1;
+pub const UNLOCKER_NONE: i32 = 0;
 /// waits for the next XeSS FG swap-chain
 pub const UNLOCKER_OFFERED: i32 = 1;
 pub const UNLOCKER_IN_USE: i32 = 2;
 
 /// Hand MFG-Unlocker (loaded and ready) to the bridge, which starts it with its next swap-chain.
+/// 0 takes it back, if it has not been started yet.
 pub fn offer_unlocker(module: usize) {
     let f = OFFER_FN.load(Relaxed);
     if f != 0 {
@@ -160,6 +162,11 @@ pub fn available() -> bool {
         }
 }
 
+/// It could be selected, but nobody has asked yet whether it works here.
+pub fn untried() -> bool {
+    READY.load(Relaxed) && state() >= 0 && PROBE.load(Relaxed) == NOT_ASKED
+}
+
 /// The graphics menu is open: find out once whether to offer XeSS FG. It starts D3D12 and Intel's
 /// DLLs for a moment, on a thread of its own; whoever never opens that menu never gets that far.
 pub fn want_probe() {
@@ -192,6 +199,15 @@ pub fn note_layout(img: u64, layout: u32) {
     for (t, l) in TRACKED.iter().zip(&LAYOUTS) {
         if t.load(Relaxed) == img {
             l.store(layout, Relaxed);
+        }
+    }
+}
+
+/// The game destroyed `img`: its handle may come back as another image, whose layout is unknown.
+pub fn forget_image(img: u64) {
+    for (t, l) in TRACKED.iter().zip(&LAYOUTS) {
+        if img != 0 && t.compare_exchange(img, 0, Relaxed, Relaxed).is_ok() {
+            l.store(u32::MAX, Relaxed);
         }
     }
 }
@@ -306,14 +322,33 @@ fn frame_data(out: &mut Frame) -> Option<()> {
     Some(())
 }
 
+/// The limit for XeLL in frames shown per second (0 = none): the menu row's, else the game's, which
+/// means rendered frames. XeLL takes 20 to 1000.
+fn shown_limit(row: u32, game: u32, images: u32) -> u32 {
+    match (row, game * images) {
+        (0, g) if (20..=1000).contains(&g) => g,
+        (0, _) => 0,
+        (r, _) => r,
+    }
+}
+#[test]
+fn limits() {
+    assert_eq!((shown_limit(120, 60, 4), shown_limit(0, 60, 4), shown_limit(0, 0, 4), shown_limit(0, 400, 4), shown_limit(0, 30, 1)), (120, 240, 0, 0, 30));
+}
+
 /// Called by the bridge at present, on the game's present thread.
-unsafe extern "C" fn frame(swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
+unsafe extern "C" fn frame(queue: usize, swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
+    /// the frame before had depth / motion data
+    static FILLED: AtomicBool = AtomicBool::new(false);
     std::panic::catch_unwind(|| {
+        crate::fg::fsr::note_present_queue(queue); // for a switch to FSR FG
         crate::fg::xefg_set_swap_size(swap_w, swap_h);
         crate::fg::xefg_begin_frame();
-        // the limit belongs to XeSS FG: none while it is off
-        set_limit(if crate::fg::effective_backend() == crate::fg::XESS { crate::fg::xess_limit() } else { 0 });
-        let filled = if crate::fg::effective_backend() == crate::fg::XESS {
+        let on = crate::fg::effective_backend() == crate::fg::XESS;
+        // the menu row belongs to XeSS FG; without it the game's own limit counts, as elsewhere
+        let images = if on && FILLED.load(Relaxed) { crate::fg::xess_mult() } else { 1 };
+        set_limit(shown_limit(if on { crate::fg::xess_limit() } else { 0 }, crate::fg::reflex::game_limit(), images));
+        let filled = if on {
             // SAFETY: the bridge passes a writable EnsxFrame.
             let filled = unsafe { out.as_mut() }.is_some_and(|out| frame_data(out).is_some());
             if filled {
@@ -330,6 +365,7 @@ unsafe extern "C" fn frame(swap_w: u32, swap_h: u32, out: *mut Frame) -> i32 {
         };
         // counts the frame for the HUD-less image (after it was read above)
         crate::fg::xefg_end_frame(last_shown());
+        FILLED.store(filled, Relaxed);
         filled as i32
     })
     .unwrap_or(0)
@@ -362,20 +398,20 @@ unsafe extern "C" fn leave() -> i32 {
     std::panic::catch_unwind(crate::fg::xefg_leave).unwrap_or(false) as i32
 }
 
+/// ensxefg_bridge.dll is there and allowed.
+pub fn installed() -> bool {
+    crate::fg::xess_allowed() && crate::dirs().1.join("ensxefg_bridge.dll").is_file()
+}
+
 /// The bridge's two entry points, if it is installed.
 fn present_fns() -> Option<(Hook, Init)> {
     static FNS: OnceLock<Option<(Hook, Init)>> = OnceLock::new();
     *FNS.get_or_init(|| {
-        let dir = &crate::dirs().1;
-        let dll = dir.join("ensxefg_bridge.dll");
-        if !dll.is_file() {
+        if !installed() {
+            crate::log("XeFG: not offered (xess=0 in ens-fg.ini, or ensxefg_bridge.dll is missing)");
             return None;
         }
-        let off = |txt: &str| txt.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "xefg_fg" && v.trim() == "0");
-        if crate::read_ini(&dir.join("ens-fg.ini")).is_ok_and(|(txt, _)| off(&txt)) {
-            crate::log("XeFG: left out (xefg_fg=0 in ens-fg.ini)");
-            return None;
-        }
+        let dll = crate::dirs().1.join("ensxefg_bridge.dll");
         // SAFETY: NUL-terminated path.
         let m = unsafe { crate::LoadLibraryW(crate::wide(&dll).as_ptr()) };
         if m.is_null() {

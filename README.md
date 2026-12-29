@@ -60,7 +60,7 @@ import the proxy's forwarded exports, which also lead to the real loader.
 On RTX 20 / 30 / 40 (unless `mfg_unlocker=0`) the proxy also loads `MFGUnlocker.dll` between the interposer and `slInit`,
 so its Streamline and NGX hooks are in place from the start. `src/gpu.rs` asks NVAPI for the card
 generation first; with an RTX 50 (or newer) in the PC, or without an RTX 20 / 30 / 40, the DLL is
-never loaded. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).
+not loaded at start-up. The XeSS FG Unlocker loads it later, on any GeForce RTX. Details: [docs/MFG-UNLOCKER.md](docs/MFG-UNLOCKER.md).
 
 On top of that, a handful of `E8 call` sites in `enshrouded.exe` are redirected (never function
 prologues) to get the frame inputs (depth, motion vectors, camera), to add the menu rows and to
@@ -94,7 +94,7 @@ the game keeps running.
 | `src/fg/hud.rs` | HDR: HUD-less colour + UI inputs by replaying the game's composite pass |
 | `src/fg/realsc.rs` | book-keeping of the real swap-chains Streamline and FidelityFX create |
 | `src/fg/reflex.rs` | hands NVIDIA Reflex between the game and Streamline |
-| `src/fg/uikeep.rs` | HDR off, DLSS FG: puts the UI of the real frame onto generated ones |
+| `src/fg/uikeep.rs` | DLSS FG: where a panel or list changes, generated frames get the UI of the real frame |
 | `src/fg/overlay.rs` | FPS overlay |
 | `src/game.rs` | exe hooks: camera, upscaler inputs, Frame Generation menu rows, VSync lock |
 | `src/dlss.rs` | DLSS Preset row, NGX preset hints, instant re-create, NGX search path for the mod folder |
@@ -105,7 +105,7 @@ the game keeps running.
 | `xefg-bridge/` | XeSS FG output in C++: shared images, Direct3D 12 swap chain, Intel's XeSS FG and XeLL. `test/present_test.cpp` runs it without the game |
 | `src/patch.rs` | call-site redirection, game build detection, signature search |
 | `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
-| `shaders/` | `mv_convert.comp`, `overlay_blend.comp` and their compiled `.spv` (embedded at build time) |
+| `shaders/` | `mv_convert.comp`, `overlay_blend.comp`, `ui_mark.comp`, `ui_put.comp` and their compiled `.spv` (embedded at build time) |
 | `third_party/` | `SHA256SUMS`, licenses, upstream source list and [MFG-Unlocker patch note](third_party/MFG-Unlocker-PATCH.md); DLLs are downloaded, not committed |
 | `release/README.txt` | user guide shipped in the zip |
 | `docs/MFG-UNLOCKER.md` | how MFG-Unlocker is integrated, log lines, failure handling |
@@ -132,8 +132,10 @@ The shaders only need recompiling if you change them
 (`glslc --target-env=vulkan1.1 -O shaders/x.comp -o shaders/x.spv`, from the Vulkan SDK).
 
 To release: bump `version` in `Cargo.toml`, add a `## [x.y.z]` section to
-[`CHANGELOG.md`](CHANGELOG.md), commit, then push a tag `vx.y.z`. GitHub Actions builds the zip
-and publishes a GitHub Release whose notes are that changelog section (the build fails without one).
+[`CHANGELOG.md`](CHANGELOG.md) and a `## x.y.z` section to
+[`docs/nexus/changelog.txt`](docs/nexus/changelog.txt), commit, then push a tag `vx.y.z`. GitHub Actions
+builds the zips, publishes a GitHub Release (its notes are the changelog sections since the previous
+tag) and uploads the zip to Nexus Mods. The build fails when one of the sections is missing.
 
 ## Third-party components
 

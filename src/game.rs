@@ -330,7 +330,8 @@ fn leaked_list(cell: &OnceLock<usize>) -> usize {
 fn fg_desc(dlss: bool, fsr: bool, xess: bool, unlocker: bool) -> &'static [u8] {
     static MADE: Mutex<Vec<(u32, &'static [u8])>> = Mutex::new(Vec::new());
     let (dlss_max, xess_max) = (if fg::max_mult() <= 2 { 2 } else { 6 }, fg::xess_max_mult());
-    let key = dlss as u32 | (fsr as u32) << 1 | (xess as u32) << 2 | (unlocker as u32) << 3 | dlss_max << 4 | xess_max << 8;
+    let off = fg::dlss_switched_off();
+    let key = dlss as u32 | (fsr as u32) << 1 | (xess as u32) << 2 | (unlocker as u32) << 3 | dlss_max << 4 | xess_max << 8 | (off as u32) << 12;
     let Ok(mut made) = MADE.lock() else { return b"" };
     if let Some((_, t)) = made.iter().find(|(k, _)| *k == key) {
         return t;
@@ -348,7 +349,7 @@ fn fg_desc(dlss: bool, fsr: bool, xess: bool, unlocker: bool) -> &'static [u8] {
     }
     if !dlss && !fsr && !xess {
         t = "Frame generation is not available on this graphics card / driver.".into();
-    } else if !dlss {
+    } else if !dlss && !off {
         t += if unlocker { "\nDLSS FG on this card needs the DLSS FG Unlocker below." } else { "\nDLSS FG needs a GeForce RTX 40 or newer." };
     }
     let t: &'static [u8] = Box::leak(t.into_bytes().into_boxed_slice());

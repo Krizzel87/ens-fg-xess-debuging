@@ -27,6 +27,7 @@ public:
     void submitEnd();
     // Vor Present: Daten markieren (frame = nullptr: fuer dieses Bild keine).
     uint32_t maxInterpolated() const;
+    bool broken() const;             // needs a new output, see SetNumInterpolatedFrames
     uint32_t limit() const;          // zuletzt gesetzter Wunsch
     void setLimit(uint32_t fps);     // ausgegebene Bilder je Sekunde, 0 = keins; GPU muss fertig sein
     // `id` = frameId() when the game presented; both may run on the present thread.

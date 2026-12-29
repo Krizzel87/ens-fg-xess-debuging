@@ -124,7 +124,7 @@ static int on_wanted() { return g_want ? static_cast<int>(g_interpolated) : 0; }
 static int on_leave() { return !g_want; }
 static void on_release(VkDevice, VkSwapchainKHR old, const VkAllocationCallbacks*);
 static void on_swapchain(uint32_t, uint32_t, VkFormat, VkColorSpaceKHR, const uint64_t*, uint32_t) {}
-static int on_frame(uint32_t, uint32_t, EnsxFrame* f) {
+static int on_frame(VkQueue, uint32_t, uint32_t, EnsxFrame* f) {
     if (!g_fg) return 0;
     *f = {};
     f->depth = g_depth.image;

@@ -7,6 +7,9 @@
 //! Reflex setting works exactly as it does without the mod.
 //! Game builds without their own Reflex: the mod drives it all the time.
 //!
+//! With XeSS FG it is Intel's XeLL (always on in the bridge, also after XeSS FG is set to Off,
+//! until another output is made); the game's FPS limit goes there.
+//!
 //! All four calls take the swap-chain. A FidelityFX swap-chain handle is not one the driver
 //! knows, so with FSR FG they must never reach it, whoever drives Reflex.
 //!
@@ -40,6 +43,12 @@ struct GameMode {
 static GAME_MODE: Mutex<Option<GameMode>> = Mutex::new(None);
 /// what Streamline's Reflex is set to: (mode 0 off / 1 on / 2 boost, frame limit in us)
 static APPLIED: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// The game's own FPS limit in rendered frames per second (0 = none), for XeLL.
+pub(crate) fn game_limit() -> u32 {
+    let us = GAME_MODE.lock().ok().and_then(|g| *g).map_or(0, |g| g.min_interval_us);
+    1_000_000u32.checked_div(us).unwrap_or(0)
+}
 
 /// The game drives Reflex itself.
 fn native() -> bool {

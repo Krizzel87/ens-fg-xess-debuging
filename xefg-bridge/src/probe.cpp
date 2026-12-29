@@ -81,14 +81,14 @@ extern "C" __declspec(dllexport) int ensx_probe(const wchar_t* dir, char* out, i
     r.line("XeFG-Kontext: %d", cr);
 
     int result = -1;
-    if (xr == XELL_RESULT_SUCCESS && cr == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+    if (xr == XELL_RESULT_SUCCESS && cr >= 0) {
         const int lr = p_xefgSwapChainSetLatencyReduction(chain, xell);
         r.line("XeFG mit XeLL verbunden: %d", lr);
         xefg_swapchain_properties_t props{};
         const int pr = p_xefgSwapChainGetProperties(chain, &props);
         r.line("max. Zwischenbilder: %u (rc %d)",
                static_cast<unsigned>(props.maxSupportedInterpolations), pr);
-        if (lr == XEFG_SWAPCHAIN_RESULT_SUCCESS) result = 0;
+        if (lr >= 0) result = 0;  // above 0: a warning (old driver)
     }
     if (chain) p_xefgSwapChainDestroy(chain);
     if (xell) p_xellDestroyContext(xell);
