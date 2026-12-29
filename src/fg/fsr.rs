@@ -20,6 +20,8 @@
 //! a normal Streamline swap-chain again. Nothing here may take the game down.
 use super::gpu::{self, vk, Desc, Ring, Vk};
 use super::*;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 const DLL_LOADER: &str = "amd_fidelityfx_loader_vk.dll";
 const DLL_FG: &str = "amd_fidelityfx_framegeneration_vk.dll";
@@ -92,7 +94,7 @@ struct ScCreate {
     dev: usize,
     swapchain: *mut u64,
     alloc: usize,
-    ci: [u64; 13], // VkSwapchainCreateInfoKHR (0x68 bytes)
+    ci: SwapchainInfo,
     game: QueueInfo,
     async_compute: QueueInfo,
     present: QueueInfo,
@@ -120,7 +122,7 @@ struct FuncsQuery {
     f: Funcs,
 }
 #[repr(C)]
-struct Backend {
+struct FfxBackend {
     h: Header,
     dev: usize,
     pd: usize,
@@ -290,22 +292,20 @@ fn set_scaling_from_chain(first: u64) {
 
 unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
-    // VkSwapchainCreateInfoKHR is 0x68 bytes: sType @0, pNext @8, oldSwapchain @0x60
-    let mut copy = [0u64; 13];
+    let mut copy: SwapchainInfo;
     let mut used = ci;
     // lives until the real call returns (the copy may point to it)
     let mut scaling = SCALING.lock().ok().and_then(|mut g| g.take());
     if HAND_OVER.load(SeqCst) != 0 || scaling.is_some() {
-        // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
-        if safe_read(ci as usize, bytes) && copy[0] as u32 == 1000001000 {
-            if copy[12] == 0 && HAND_OVER.load(SeqCst) != 0 {
-                copy[12] = HAND_OVER.swap(0, SeqCst);
+        if let Some(info) = SwapchainInfo::read(ci) {
+            copy = info;
+            if copy.old == 0 && HAND_OVER.load(SeqCst) != 0 {
+                copy.old = HAND_OVER.swap(0, SeqCst);
             }
             if let Some(s) = scaling.as_mut() {
-                if !super::realsc::pnext_types(copy[1]).contains(&ST_PRESENT_SCALING) {
-                    s[1] = copy[1];
-                    copy[1] = s.as_ptr() as u64;
+                if !super::realsc::pnext_types(copy.next).contains(&ST_PRESENT_SCALING) {
+                    s[1] = copy.next;
+                    copy.next = s.as_ptr() as u64;
                     log(&format!(
                         "FSR: the game's present scaling (behaviour {:#x}, gravity {:#x}/{:#x}) added to FidelityFX's real swap-chain",
                         s[2] & 0xffff_ffff,
@@ -314,11 +314,11 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
                     ));
                 }
             }
-            used = copy.as_ptr() as *const c_void;
+            used = copy.as_ptr();
         }
     }
     // an oldSwapchain with present scaling: the new one keeps it (realsc::keep_old_scaling)
-    let mut copy2 = [0u64; 13];
+    let mut copy2 = SwapchainInfo::default();
     let mut st = [0u64; 4];
     let used = super::realsc::keep_old_scaling(used, &mut copy2, &mut st);
     // SAFETY: the real System32 function (stored before this wrapper was installed); `used` is
@@ -341,18 +341,11 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
 // Destroying a swap-chain and then creating the next one WITHOUT oldSwapchain can leave the
 // window busy for good (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR on every later create, e.g. after a
 // switch to windowed mode while FSR FG was on). So when the game drops a FidelityFX swap-chain,
-// FidelityFX's destroy of its REAL swap-chain is held back (`teardown_keep_window`); the next
+// FidelityFX's destroy of its REAL swap-chain is held back (`teardown`); the next
 // swap-chain, FidelityFX or Streamline, takes the window over from it as oldSwapchain and it is
 // destroyed right after (fg.rs). Device / surface destroy flush it first.
 static KEEP_REAL: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-
-/// `teardown`, but the real swap-chain under the FidelityFX one stays alive (see above).
-pub fn teardown_keep_window(dev: usize, why: &str) {
-    KEEP_REAL.store(true, SeqCst);
-    teardown(dev, why);
-    KEEP_REAL.store(false, SeqCst);
-}
 
 /// The held-back real swap-chain handle (0 = none; log only, never waits).
 pub fn retired_handle() -> String {
@@ -367,6 +360,13 @@ pub fn take_retired() -> Option<(usize, u64)> {
     RETIRED.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Gives it back: the next swap-chain, or the end of the device, takes care of it.
+pub fn put_retired(dev: usize, sc: u64) {
+    if let Ok(mut g) = RETIRED.lock() {
+        g.get_or_insert((dev, sc));
+    }
+}
+
 /// Destroys a real swap-chain with the System32 loader's function.
 pub fn destroy_real(dev: usize, sc: u64, why: &str) {
     type F = unsafe extern "system" fn(usize, u64, *const c_void);
@@ -374,9 +374,7 @@ pub fn destroy_real(dev: usize, sc: u64, why: &str) {
     if sc == 0 || d == 0 {
         return;
     }
-    if let Some(v) = Vk::get() {
-        vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-    }
+    gpu::wait_idle();
     super::realsc::note_destroyed(sc);
     // SAFETY: real vkDestroySwapchainKHR on a real swap-chain FidelityFX created and gave up
     // (its own destroy was held back); nobody presents to it; GPU idle.
@@ -523,6 +521,35 @@ pub fn native_image_count(dev: usize, sc: u64) -> Option<(i32, u32)> {
     Some((r, n))
 }
 
+static R_CREATE_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// CreateEventW for AMD's library: the same event without its name.
+unsafe extern "system" fn x_create_event(sa: *const c_void, manual: i32, initial: i32, _name: *const u16) -> *mut c_void {
+    type F = unsafe extern "system" fn(*const c_void, i32, i32, *const u16) -> *mut c_void;
+    // SAFETY: the function the import slot held (set before the slot was changed), same arguments
+    // but for the name, which may be NULL.
+    unsafe { std::mem::transmute::<usize, F>(R_CREATE_EVENT.load(SeqCst))(sa, manual, initial, std::ptr::null()) }
+}
+/// AMD's frame generation library gives the events between its threads fixed names
+/// ("PresentEvent", "InterpolationEvent", "PacerEvent"). Named events are shared by all programs
+/// of the user: two programs with FSR frame generation (or two swap-chains in one) take each
+/// other's signals, and both stand still. It keeps the handles and never opens an event by name,
+/// so it does not need the names. Returns the number of import slots changed.
+fn private_events(lib: usize) -> usize {
+    let mut n = 0;
+    for at in crate::coexist::import_slots(lib, b"CreateEventW") {
+        // SAFETY: an import slot of the loaded library (import_slots), 8 bytes, aligned.
+        let real = unsafe { *(at as *const usize) };
+        if real == 0 || R_CREATE_EVENT.load(SeqCst) != 0 {
+            continue;
+        }
+        R_CREATE_EVENT.store(real, SeqCst);
+        if crate::coexist::swap_slot(at, x_create_event as *const () as usize).is_some() {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn ffx() -> Option<&'static Ffx> {
     FFX.get_or_init(|| {
         let dir = &dirs().1;
@@ -536,6 +563,10 @@ fn ffx() -> Option<&'static Ffx> {
         // asks for it by name (it would not search our folder by itself)
         // SAFETY: absolute, NUL-terminated paths; signed AMD DLLs from our own folder.
         let m_fg = unsafe { LoadLibraryW(wide(&fg).as_ptr()) };
+        if !m_fg.is_null() && private_events(m_fg as usize) == 0 {
+            log("FSR: AMD's library keeps its shared event names (import not found): another program with FSR frame generation can make the game stand still");
+        }
+        // SAFETY: as above.
         let m = if m_fg.is_null() { std::ptr::null_mut() } else { unsafe { LoadLibraryW(wide(&ld).as_ptr()) } };
         let p = |n: &str| proc(m, n);
         let (c, d, cf, q, ds) = (p("ffxCreateContext"), p("ffxDestroyContext"), p("ffxConfigure"), p("ffxQuery"), p("ffxDispatch"));
@@ -577,9 +608,6 @@ static SHOWN: AtomicU32 = AtomicU32::new(0);
 static CHAIN_HANDLE: AtomicU64 = AtomicU64::new(0);
 /// FG context for the frame generation callback (0 while none)
 static FG_CTX: AtomicUsize = AtomicUsize::new(0);
-/// hud.rs: frame number (hud::FRAME_NO) the hud-less image was last written + the image
-pub static HUD_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-pub static HUD_IMAGE: AtomicU64 = AtomicU64::new(0);
 
 pub fn fail(why: &str) {
     if !FAILED.swap(true, SeqCst) {
@@ -608,7 +636,10 @@ fn can_make_chain() -> bool {
     available() && game_queue_family().is_some()
 }
 fn game_queue_family() -> Option<u32> {
-    let q = GAME_QUEUE.load(Relaxed);
+    family_of(GAME_QUEUE.load(Relaxed))
+}
+/// Family of a queue the game got.
+pub fn family_of(q: usize) -> Option<u32> {
     if q == 0 {
         return None;
     }
@@ -625,15 +656,17 @@ pub fn chain_handle() -> u64 {
 pub fn owns(sc: u64) -> bool {
     sc != 0 && CHAIN_HANDLE.load(Relaxed) == sc
 }
-/// Should the game's swap-chain be a FidelityFX one? (`backend` = effective requested backend)
-pub fn want_chain(backend: u32) -> bool {
+/// Should the game's swap-chain be a FidelityFX one? (`backend` = the effective one)
+pub fn want_chain(backend: Backend) -> bool {
     if failed() {
         return false;
     }
     match backend {
-        2 => can_make_chain(),
-        1 => false,
-        _ => active(), // off: keep whatever exists
+        Backend::Fsr => can_make_chain(),
+        Backend::Dlss => false,
+        // off: keep whatever exists, unless the mod has given up (then the game gets its own
+        // Reflex back, which cannot work on this swap-chain)
+        _ => active() && !super::GAVE_UP.load(Relaxed),
     }
 }
 pub fn set_generate(on: bool) {
@@ -652,26 +685,37 @@ pub struct QueuePlan {
     pub ci: Vec<u64>,
     _infos: Vec<u64>,
     _prios: Vec<Vec<f32>>,
-    present: (u32, u32),
+    /// None: FSR FG is not possible, only XeSS FG needs the other one
+    present: Option<(u32, u32)>,
     acquire: (u32, u32),
 }
 
-/// Adds a present queue and an image-acquire queue to the game's device create info. None =
-/// leave the create info as it is (FSR then stays unavailable).
+/// Adds a present queue (FSR FG) and an image-acquire queue (FSR FG, XeSS FG) to the game's device
+/// create info. None = leave the create info as it is (FSR then stays unavailable, and XeSS FG
+/// shares a queue with the game).
 pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
-    if !super::cfg().fsr || FILES.iter().any(|f| !dirs().1.join(f).exists()) {
-        log("FSR: not offered (fsr=0 or FidelityFX DLLs missing) -> no extra queues");
+    #[cfg(feature = "testhooks")]
+    if std::env::var_os("ENS_NO_QUEUES").is_some() {
+        return None;
+    }
+    let fsr = if !super::cfg().fsr || FILES.iter().any(|f| !dirs().1.join(f).exists()) {
+        log("FSR: not offered (fsr=0 or FidelityFX DLLs missing)");
+        false
+    } else {
+        true
+    };
+    if !fsr && !xefg::installed() {
         return None;
     }
     let s = sys()?;
     let mut c = [0u64; 9];
     // SAFETY: c is 0x48 bytes; safe_read validates the source range.
     let cb = unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr() as *mut u8, 0x48) };
-    if !safe_read(ci, cb) || u32::from_le_bytes(cb[0..4].try_into().ok()?) != 3 {
+    if !safe_read(ci, cb) || u32_at(&cb, 0) != 3 {
         return None;
     }
-    let n = u32::from_le_bytes(cb[0x14..0x18].try_into().ok()?) as usize;
-    let arr = u64::from_le_bytes(cb[0x18..0x20].try_into().ok()?) as usize;
+    let n = u32_at(&cb, 0x14) as usize;
+    let arr = u64_at(&cb, 0x18) as usize;
     if n == 0 || n > 32 || arr == 0 {
         return None;
     }
@@ -684,9 +728,9 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
         }
         entries.push(e);
     }
-    let fam_of = |e: &[u8; 0x28]| u32::from_le_bytes(e[0x14..0x18].try_into().unwrap_or_default());
-    let cnt_of = |e: &[u8; 0x28]| u32::from_le_bytes(e[0x18..0x1c].try_into().unwrap_or_default());
-    let flags_of = |e: &[u8; 0x28]| u32::from_le_bytes(e[0x10..0x14].try_into().unwrap_or_default());
+    let fam_of = |e: &[u8; 0x28]| u32_at(&e, 0x14);
+    let cnt_of = |e: &[u8; 0x28]| u32_at(&e, 0x18);
+    let flags_of = |e: &[u8; 0x28]| u32_at(&e, 0x10);
     // queue families (VkQueueFamilyProperties: 24 bytes, flags @0, count @4)
     let fprops = proc(s.module, "vkGetPhysicalDeviceQueueFamilyProperties");
     let fpresent = proc(s.module, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
@@ -701,7 +745,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     vk!(fprops, fn(usize, *mut u32, *mut u8), pd, &mut nf2, props.as_mut_ptr());
     let fams: Vec<(u32, u32, bool)> = (0..nf2.min(nf) as usize)
         .map(|f| {
-            let flags = u32::from_le_bytes(props[f * 24..f * 24 + 4].try_into().unwrap_or_default());
+            let flags = u32_at(&props, f * 24);
             let count = u32::from_le_bytes(props[f * 24 + 4..f * 24 + 8].try_into().unwrap_or_default());
             let present = vk!(fpresent, fn(usize, u32) -> u32, pd, f as u32) != 0;
             (flags, count, present)
@@ -717,10 +761,25 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     log(&format!("FSR: queue families: {}", desc.join(", ")));
     let pick = |spare: &Vec<i64>, want: &dyn Fn(u32, bool) -> bool| (0..fams.len()).find(|&f| spare[f] >= 1 && want(fams[f].0, fams[f].2));
     // present: a graphics family that can present, else a compute family that can present
-    let present = pick(&spare, &|fl, p| p && fl & 1 != 0).or_else(|| pick(&spare, &|fl, p| p && fl & 2 != 0))?;
-    spare[present] -= 1;
+    let find_present = || pick(&spare, &|fl, p| p && fl & 1 != 0).or_else(|| pick(&spare, &|fl, p| p && fl & 2 != 0));
+    let mut present = if fsr { find_present() } else { None };
+    if let Some(p) = present {
+        spare[p] -= 1;
+    }
     // image acquire: no capability needed; prefer a family the game does not render on
-    let acquire = pick(&spare, &|fl, _| fl & 1 == 0 && fl & 2 != 0).or_else(|| pick(&spare, &|fl, _| fl & 3 == 0 && fl & 4 != 0)).or_else(|| pick(&spare, &|_, _| true))?;
+    let acquire = pick(&spare, &|fl, _| fl & 1 == 0 && fl & 2 != 0).or_else(|| pick(&spare, &|fl, _| fl & 3 == 0 && fl & 4 != 0)).or_else(|| pick(&spare, &|_, _| true));
+    let acquire = match (acquire, present) {
+        (Some(a), _) => a,
+        // one spare queue in all: FSR FG needs two, XeSS FG one
+        (None, Some(p)) if xefg::installed() => {
+            present = None;
+            p
+        }
+        _ => {
+            log("FSR: no spare queues on this graphics card -> FSR FG not offered");
+            return None;
+        }
+    };
     // build the new queue create infos: add to the family's flags==0 entry, or append one
     let mut prios: Vec<Vec<f32>> = Vec::new();
     let mut infos: Vec<[u8; 0x28]> = entries.clone();
@@ -728,7 +787,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
         match infos.iter().position(|e| fam_of(e) == fam && flags_of(e) == 0) {
             Some(i) => {
                 let old = cnt_of(&infos[i]);
-                let p_old = u64::from_le_bytes(infos[i][0x20..0x28].try_into().ok()?) as usize;
+                let p_old = u64_at(&infos[i], 0x20) as usize;
                 let mut p = vec![0f32; old as usize];
                 // SAFETY: p is `old` f32s; safe_read validates the source range.
                 let pb = unsafe { std::slice::from_raw_parts_mut(p.as_mut_ptr() as *mut u8, old as usize * 4) };
@@ -754,24 +813,32 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
             }
         }
     };
-    let pi = index_of(present as u32, &mut infos, &mut prios)?;
+    let present = match present {
+        Some(p) => Some((p as u32, index_of(p as u32, &mut infos, &mut prios)?)),
+        None => None,
+    };
     let ai = index_of(acquire as u32, &mut infos, &mut prios)?;
     // u64 storage keeps the 8-byte alignment Vulkan expects
     let mut ib = vec![0u64; infos.len() * 5];
     for (k, e) in infos.iter().enumerate() {
         for j in 0..5 {
-            ib[k * 5 + j] = u64::from_le_bytes(e[j * 8..j * 8 + 8].try_into().ok()?);
+            ib[k * 5 + j] = u64_at(&e, j * 8);
         }
     }
     let mut new_ci = c.to_vec();
     // queueCreateInfoCount @0x14 (high half of word 2), pQueueCreateInfos @0x18 (word 3)
     new_ci[2] = (new_ci[2] & 0xffff_ffff) | ((infos.len() as u64) << 32);
     new_ci[3] = ib.as_ptr() as u64;
-    log(&format!("FSR: adding queues for the FidelityFX swap-chain: present = family {present} #{pi}, image acquire = family {acquire} #{ai}"));
-    Some(QueuePlan { ci: new_ci, _infos: ib, _prios: prios, present: (present as u32, pi), acquire: (acquire as u32, ai) })
+    log(&format!("FSR: adding queues (family, number): present {present:?}, image acquire ({acquire}, {ai})"));
+    Some(QueuePlan { ci: new_ci, _infos: ib, _prios: prios, present, acquire: (acquire as u32, ai) })
 }
 
-/// After the device was created with the plan: fetch our two queues.
+/// Our own image-acquire queue (0 = none). Unused by FSR while XeFG output is on.
+pub fn acquire_queue() -> usize {
+    ACQ_Q.load(SeqCst)
+}
+
+/// After the device was created with the plan: fetch our queues.
 pub fn device_created(dev: usize, plan: &QueuePlan) {
     let gq = crate::sys_gdpa(dev, c"vkGetDeviceQueue".as_ptr());
     if gq == 0 {
@@ -779,14 +846,19 @@ pub fn device_created(dev: usize, plan: &QueuePlan) {
     }
     let mut p = 0usize;
     let mut a = 0usize;
-    vk!(gq, fn(usize, u32, u32, *mut usize), dev, plan.present.0, plan.present.1, &mut p);
+    if let Some((family, index)) = plan.present {
+        vk!(gq, fn(usize, u32, u32, *mut usize), dev, family, index, &mut p);
+    }
     vk!(gq, fn(usize, u32, u32, *mut usize), dev, plan.acquire.0, plan.acquire.1, &mut a);
-    log(&format!("FSR: extra queues: present {p:#x} (family {}), image acquire {a:#x} (family {})", plan.present.0, plan.acquire.0));
-    if p != 0 && a != 0 && p != a {
-        PRESENT_FAM.store(plan.present.0, SeqCst);
-        ACQ_FAM.store(plan.acquire.0, SeqCst);
+    log(&format!("FSR: extra queues: present {p:#x} {:?}, image acquire {a:#x} {:?}", plan.present, plan.acquire));
+    if a == 0 || p == a {
+        return;
+    }
+    ACQ_FAM.store(plan.acquire.0, SeqCst);
+    ACQ_Q.store(a, SeqCst);
+    if let Some((family, _)) = plan.present.filter(|_| p != 0) {
+        PRESENT_FAM.store(family, SeqCst);
         PRESENT_Q.store(p, SeqCst);
-        ACQ_Q.store(a, SeqCst);
     }
 }
 
@@ -845,7 +917,7 @@ pub(super) fn surface_format(vkfmt: u32) -> u32 {
 
 /// Creates the FidelityFX swap-chain + frame generation context. `ci` = the game's create info
 /// (oldSwapchain already 0). None = could not (FSR is then switched off; caller falls back).
-pub fn create_chain(dev: usize, ci: &[u64; 13]) -> Option<u64> {
+pub fn create_chain(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     let r = catch_unwind(|| create_chain_inner(dev, ci));
     match r {
         Ok(Some(h)) => Some(h),
@@ -860,7 +932,7 @@ pub fn create_chain(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     }
 }
 
-fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
+fn create_chain_inner(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
     let f = ffx()?;
     let s = sys()?;
     let gq = GAME_QUEUE.load(SeqCst);
@@ -872,13 +944,10 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     // VkSwapchainPresentScalingCreateInfoEXT. The whole chain is left out; present() drops the
     // present-time pNext as well. Logged below as "game pNext".
     // Exception: the present-scaling struct goes to the driver's real create (x_create_sc).
-    let game_chain = ci[1];
+    let game_chain = ci.next;
     let mut ci = *ci;
-    ci[1] = 0;
-    // SAFETY: ci is 0x68 bytes of plain data.
-    let cib = unsafe { std::slice::from_raw_parts(ci.as_ptr() as *const u8, 0x68) };
-    let u = |o: usize| u32::from_le_bytes(cib[o..o + 4].try_into().unwrap_or_default());
-    let (fmt, cs, w, h) = (u(0x24), u(0x28), u(0x2c), u(0x30));
+    ci.next = 0;
+    let (fmt, cs, w, h) = (ci.format, ci.colour_space, ci.w, ci.h);
     let bb = surface_format(fmt);
     if bb == 0 || w == 0 || h == 0 {
         log(&format!("FSR: swap-chain format {fmt} / size {w}x{h} not supported"));
@@ -907,12 +976,12 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
             chain.push("unreadable".to_string());
             break;
         }
-        chain.push(u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()).to_string());
-        p = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default()) as usize;
+        chain.push(u32_at(&b, 0).to_string());
+        p = u64_at(&b, 8) as usize;
     }
     log(&format!(
         "FSR: creating the FidelityFX swap-chain: flags {:#x}, minImageCount {}, usage {:#x}, sharing {}, present mode {}, game pNext [{}] (left out), present queue {:#x} (family {}), acquire queue {:#x} (family {})",
-        u(0x10), u(0x20), u(0x38), u(0x3c), u(0x58), chain.join(","),
+        ci.flags, ci.min_images, ci.usage, ci.sharing, ci.present_mode, chain.join(","),
         desc.present.queue, desc.present.family, desc.acquire.queue, desc.acquire.family
     ));
     if let Ok(mut g) = REC_LINES.lock() {
@@ -997,7 +1066,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     // game's first UI pass; same format as the swap-chain either way
     let hudless = !super::hud::disabled() && (fmt == 64 || (cs == 0 && surface_format(fmt) != 0));
     let hud = Hudless { h: hdr(T_FG_HUDLESS, std::ptr::null()), format: surface_format(fmt) };
-    let backend = Backend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: s.gdpa };
+    let backend = FfxBackend { h: hdr(T_BACKEND_VK, if hudless { &hud.h } else { std::ptr::null() }), dev, pd, gdpa: s.gdpa };
     let fver = Version { h: hdr(T_FG_VERSION, &backend.h), version: FG_VERSION };
     let mut fdesc = FgCreate {
         h: hdr(T_FG_CREATE, &fver.h),
@@ -1026,6 +1095,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
         *g = Some(Chain { handle: sc, sc_ctx, fg_ctx, f: fs, w, h, hudless, fmt, frame_id: 0, last_count: 0, last_present: None, gen_logged: 0 });
     }
     CHAIN_HANDLE.store(sc, SeqCst);
+    let _ = stopper();
     ERRORS.store(0, SeqCst);
     if hdr_cs && set_hdr_fn != 0 {
         let (meta, from_game) = hdr_meta_for_new_chain();
@@ -1077,27 +1147,112 @@ unsafe extern "C" fn fg_callback(params: *mut Header, _ctx: *mut c_void) -> u32 
     .unwrap_or(1)
 }
 
-/// Destroys the FidelityFX swap-chain and contexts (the game's swap-chain is gone afterwards).
-pub fn teardown(dev: usize, why: &str) {
-    let _ = catch_unwind(|| {
-        let Some(c) = CHAIN.lock().ok().and_then(|mut g| g.take()) else { return };
-        CHAIN_HANDLE.store(0, SeqCst);
-        log(&format!("FSR: destroying the FidelityFX swap-chain ({why})"));
-        let Some(f) = ffx() else { return };
-        // stop generation first: waits for queued presents and ends the presenter thread
-        let _ = configure(f, &c, false, FfxRes::default());
-        if let Some(v) = Vk::get() {
-            vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+/// A FidelityFX swap-chain on its way out: a thread of its own switches frame generation off.
+struct Stopping {
+    dev: usize,
+    chain: Arc<Chain>,
+    since: std::time::Instant,
+    off: mpsc::Receiver<u32>,
+    logged: bool,
+}
+static STOPPING: Mutex<Option<Stopping>> = Mutex::new(None);
+
+/// How long the game's thread waits for it. Windows may show FidelityFX's last image only once the
+/// game is done with a message to its window, and the game re-creates its swap-chain from inside such
+/// messages (window dragged to a screen with another scaling): waiting for the end froze the game.
+pub const PATIENCE: Duration = Duration::from_millis(300);
+/// The same where the game cannot come back later (it destroys its device or window surface).
+pub const PATIENCE_END: Duration = Duration::from_secs(10);
+
+/// A swap-chain is still on its way out.
+pub fn stopping() -> bool {
+    STOPPING.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Destroys the FidelityFX swap-chain and contexts, if there are any. The real swap-chain below stays
+/// alive (RETIRED, see above). False: its last images are not out yet after `patience`; the handle is
+/// gone for the game, and a later call has to finish the work before anything new gets the window.
+pub fn teardown(dev: usize, why: &str, patience: Duration) -> bool {
+    catch_unwind(|| {
+        begin_teardown(dev, why);
+        finish_teardown(patience)
+    })
+    .unwrap_or(true)
+}
+
+type StopJob = (Arc<Chain>, mpsc::Sender<u32>);
+/// The thread that switches frame generation off: FidelityFX waits there, without a limit, for the
+/// presents still queued. Started with the first swap-chain: a new thread cannot run while Windows
+/// loads a DLL (up to 2 s for MFG-Unlocker), which would use up `PATIENCE`.
+fn stopper() -> Option<&'static Mutex<mpsc::Sender<StopJob>>> {
+    static T: OnceLock<Option<Mutex<mpsc::Sender<StopJob>>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let (tx, jobs) = mpsc::channel::<StopJob>();
+        let work = move || {
+            for (chain, done) in jobs {
+                let rc = catch_unwind(AssertUnwindSafe(|| ffx().map(|f| configure(f, &chain, false, FfxRes::default())))).ok().flatten();
+                let _ = done.send(rc.unwrap_or(1));
+            }
+        };
+        std::thread::Builder::new().name("ens-fg FSR stop".into()).spawn(work).ok().map(|_| Mutex::new(tx))
+    })
+    .as_ref()
+}
+
+fn begin_teardown(dev: usize, why: &str) {
+    let Some(c) = CHAIN.lock().ok().and_then(|mut g| g.take()) else { return };
+    CHAIN_HANDLE.store(0, SeqCst);
+    log(&format!("FSR: destroying the FidelityFX swap-chain ({why})"));
+    let chain = Arc::new(c);
+    let (done, off) = mpsc::channel();
+    let since = std::time::Instant::now();
+    // stop generation first. Without the thread `off` reports the lost sender: the contexts are then
+    // destroyed without it
+    if !stopper().is_some_and(|t| t.lock().is_ok_and(|t| t.send((chain.clone(), done)).is_ok())) {
+        log("FSR: no thread to switch frame generation off");
+    }
+    if let Ok(mut g) = STOPPING.lock() {
+        *g = Some(Stopping { dev, chain, since, off, logged: false });
+    }
+}
+
+fn finish_teardown(patience: Duration) -> bool {
+    let Ok(mut g) = STOPPING.lock() else { return true };
+    let Some(s) = g.as_mut() else { return true };
+    let off = match s.off.recv_timeout(patience) {
+        Ok(rc) => rc,
+        Err(mpsc::RecvTimeoutError::Disconnected) => 1,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if !std::mem::replace(&mut s.logged, true) {
+                log(&format!("FSR: the last images are not on the screen after {} ms: the game goes on without waiting for them", s.since.elapsed().as_millis()));
+            }
+            return false;
         }
-        FG_CTX.store(0, SeqCst);
-        let mut fc = c.fg_ctx;
-        let mut sc = c.sc_ctx;
-        // SAFETY: our contexts, destroyed once, frame generation first (FidelityFX order).
-        let (a, b) = in_sl(|| unsafe { ((f.destroy)(&mut fc, 0), (f.destroy)(&mut sc, 0)) });
-        vk!(c.f.destroy, fn(usize, u64, usize, usize), dev, c.handle, 0, 0);
-        log(&format!("FSR: contexts destroyed ({a}/{b}), swap-chain destroyed"));
-        SHOWN.store(0, Relaxed);
-    });
+    };
+    let Some(Stopping { dev, chain: c, since, .. }) = g.take() else { return true };
+    drop(g);
+    let ms = since.elapsed().as_millis();
+    if off != 0 || ms >= 500 {
+        log(&format!("FSR: frame generation off -> {off} after {ms} ms"));
+    }
+    let Some(f) = ffx() else { return true };
+    let lost = gpu::wait_idle() == Some(gpu::DEVICE_LOST);
+    FG_CTX.store(0, SeqCst);
+    if lost {
+        // FidelityFX asks a lost device for ever whether its last frame is done
+        log("FSR: the FidelityFX contexts are left alone: the graphics device is lost");
+        return true;
+    }
+    let mut fc = c.fg_ctx;
+    let mut sc = c.sc_ctx;
+    KEEP_REAL.store(true, SeqCst);
+    // SAFETY: our contexts, destroyed once, frame generation first (FidelityFX order).
+    let (a, b) = in_sl(|| unsafe { ((f.destroy)(&mut fc, 0), (f.destroy)(&mut sc, 0)) });
+    vk!(c.f.destroy, fn(usize, u64, usize, usize), dev, c.handle, 0, 0);
+    KEEP_REAL.store(false, SeqCst);
+    log(&format!("FSR: contexts destroyed ({a}/{b}), swap-chain destroyed ({} ms in all)", since.elapsed().as_millis()));
+    SHOWN.store(0, Relaxed);
+    true
 }
 
 // ------------------------------------------------------------------ replacement functions
@@ -1120,7 +1275,7 @@ static HDR_META: Mutex<Option<[u8; 0x40]>> = Mutex::new(None);
 /// Keeps a copy of the game's HDR metadata (fg.rs w_set_hdr, every call).
 pub fn remember_hdr(meta: *const c_void) {
     let mut b = [0u8; 0x40];
-    if safe_read(meta as usize, &mut b) && u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) == 1000105000 {
+    if safe_read(meta as usize, &mut b) && u32_at(&b, 0) == 1000105000 {
         b[8..16].copy_from_slice(&[0u8; 8]); // pNext: not ours to keep
         if let Ok(mut g) = HDR_META.lock() {
             *g = Some(b);
@@ -1363,15 +1518,12 @@ pub fn present(queue: usize, info: *const c_void, sc: u64) -> Option<i32> {
     }
     // hud-less colour: only if hud.rs wrote it for this very frame, in this swap-chain's format
     // (HDR: left in GENERAL by a compute pass; SDR: SHADER_READ_ONLY after a copy, read-only)
-    let hfmt = super::hud::HUD_FMT.load(Relaxed);
-    let hudless = if c.hudless && generate && hfmt == c.fmt && HUD_FRAME.load(Relaxed) == super::hud::FRAME_NO.load(Relaxed) {
-        if super::hud::HUD_LAYOUT.load(Relaxed) == 1 {
-            tex(HUD_IMAGE.load(Relaxed), surface_format(hfmt), c.w, c.h, USAGE_UAV, STATE_UAV)
-        } else {
-            tex(HUD_IMAGE.load(Relaxed), surface_format(hfmt), c.w, c.h, 0, STATE_READ)
+    let hudless = match super::hud::current() {
+        Some(i) if c.hudless && generate && i.fmt == c.fmt => {
+            let (usage, state) = if i.layout == 1 { (USAGE_UAV, STATE_UAV) } else { (0, STATE_READ) };
+            tex(i.image, surface_format(i.fmt), c.w, c.h, usage, state)
         }
-    } else {
-        FfxRes::default()
+        _ => FfxRes::default(),
     };
     // every switch of frameGenerationEnabled makes FidelityFX wait for the GPU: count them
     static LAST_GEN: AtomicBool = AtomicBool::new(false);
@@ -1420,6 +1572,32 @@ pub fn selftest() -> bool {
     // with the AMD DLLs in the folder: they must load and export the whole API
     let present = FILES.iter().all(|f| dirs().1.join(f).exists());
     let loads = !present || ffx().is_some();
-    log(&format!("SELFTEST fsr: ids/formats={ok} dlls present={present} load+exports={loads}"));
-    ok && loads
+    let events = !present || private_events_work();
+    log(&format!("SELFTEST fsr: ids/formats={ok} dlls present={present} load+exports={loads} private events={events}"));
+    ok && loads && events
+}
+/// Two events made with the same name through the library's import slot must be two events.
+fn private_events_work() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn SetEvent(h: *mut c_void) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+        fn CloseHandle(h: usize) -> i32;
+    }
+    type F = unsafe extern "system" fn(*const c_void, i32, i32, *const u16) -> *mut c_void;
+    // SAFETY: plain module lookup of the library loaded by ffx().
+    let lib = unsafe { GetModuleHandleW(wide(std::path::Path::new(DLL_FG)).as_ptr()) } as usize;
+    let slots = crate::coexist::import_slots(lib, b"CreateEventW");
+    let [at] = slots[..] else { return false };
+    let name = wide(std::path::Path::new("EnsFgSelftestEvent"));
+    // SAFETY: the slot holds a CreateEventW; both handles are ours and closed here.
+    unsafe {
+        let create = std::mem::transmute::<usize, F>(*(at as *const usize));
+        let (a, b) = (create(std::ptr::null(), 0, 0, name.as_ptr()), create(std::ptr::null(), 0, 0, name.as_ptr()));
+        let ok = !a.is_null() && !b.is_null() && SetEvent(a) != 0 && WaitForSingleObject(b, 0) == 0x102 && WaitForSingleObject(a, 0) == 0;
+        CloseHandle(a as usize);
+        CloseHandle(b as usize);
+        ok
+    }
 }

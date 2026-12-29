@@ -14,16 +14,18 @@ With the row off, RTX 20 / 30 get no DLSS FG and RTX 40 at most 2x. The DLL is n
 off switch. Its Streamline and NGX hooks are installed and pass calls through, and on RTX 40 NVIDIA's
 DLSS FG module is patched in memory when it loads, so the card's own 2x runs through it as well.
 
+XeSS FG 3x - 6x on every GeForce RTX card goes through the same DLL; see [below](#xess-fg).
+
 ## Which cards
 
 `src/gpu.rs` asks NVAPI for the architecture of every NVIDIA card before Streamline starts.
 
 | Cards in the PC | Menu switch | DLSS FG with the switch on |
 |---|---|---|
-| RTX 50 or newer (also next to an older card) | hidden, DLL never loaded | what Streamline reports |
+| RTX 50 or newer (also next to an older card) | hidden, DLL only loaded for XeSS FG | what Streamline reports |
 | RTX 40 | shown | what Streamline reports, up to 6x (2x with the switch off) |
 | RTX 20 / 30 | shown | what Streamline reports, up to 6x (none with the switch off) |
-| GTX, AMD, Intel | hidden, DLL never loaded | none (FSR FG only) |
+| GTX, AMD, Intel | hidden, DLL never loaded | none (FSR FG or XeSS FG) |
 
 Once the game has created its Vulkan device, that device is matched to one of these cards. If
 the game runs on another card than the RTX 20 / 30 / 40, the limits and checks below do not apply.
@@ -54,6 +56,30 @@ of the overlay that is switched off.
 
 The companion raises the maximum while NGX starts, which can be after the first
 capability query. The mod therefore asks Streamline again every 300 frames up to frame 6000.
+
+## XeSS FG
+
+Intel's XeSS FG makes one generated frame per rendered one on other makers' cards. With
+`xess_fg_unlocker=1` (default 0; the row *XeSS FG Unlocker (Experimental)*, shown with XeSS FG
+selected on a GeForce RTX) MFG-Unlocker raises that to five. `src/xess_unlock.rs`:
+
+1. Once XeSS FG is selected, the DLL is loaded on a thread of its own (on RTX 20 / 30 / 40 it is
+   there already). It takes 2 - 3 s; the picture goes on as it was. Loaded this late it does nothing
+   for DLSS FG, and the DLSS FG limits stay as they are.
+2. Its worker thread has to be done before it is asked for XeSS FG, else it refuses for the whole
+   session. The sign is its status file with our process id in the folder `MFG-Unlocker`.
+3. With the next XeSS FG swap-chain `xefg-bridge/src/unlocker.cpp` calls `d3d12Init` before Intel's
+   context is made. That works once per process.
+4. Each multiplier is watched: 120 of at most 900 frames must show all images, else 2x for the rest
+   of the session, or until the row is switched off and on.
+
+After a crash with it on RTX 20 / 30 / 40 (table below) it is not loaded for XeSS FG either.
+
+The file `ens-fg.xess-unlocker-check` exists while something is being tried. Still there at the next
+start = the game died with it, and the row is switched off. When loading fails, XeSS FG stays at 2x.
+`mfg_unlocker=0` also covers this. On Intel Arc XeSS FG does 2x - 4x by itself; on AMD it stays at 2x.
+
+Tested on an RTX 5080 with a test program, not in the game yet.
 
 ## When something fails
 

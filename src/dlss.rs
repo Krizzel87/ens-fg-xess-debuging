@@ -188,7 +188,7 @@ pub(crate) fn file_version(path: &Path) -> Option<(u32, u32, u32, u32)> {
         if at < start || at + 52 > start + buf.len() {
             return None;
         }
-        let rd = |o: usize| u32::from_le_bytes(buf[at - start + o..at - start + o + 4].try_into().unwrap_or_default());
+        let rd = |o: usize| u32_at(&buf, at - start + o);
         if rd(0) != 0xFEEF_04BD {
             return None;
         }
@@ -292,7 +292,7 @@ unsafe extern "system" fn h_ngx_init(id: u64, data: usize, inst: usize, pd: usiz
             return false;
         }
         paths.push(p.as_ptr() as usize);
-        let (list, n) = (u64::from_le_bytes(ci[0..8].try_into().unwrap_or_default()) as usize, u32::from_le_bytes(ci[8..12].try_into().unwrap_or_default()));
+        let (list, n) = (u64_at(&ci, 0) as usize, u32_at(&ci, 8));
         for i in 0..n.min(16) as usize {
             match safe_read_u64(list + i * 8) {
                 Some(q) if q != 0 => paths.push(q as usize),
@@ -450,7 +450,7 @@ unsafe extern "system" fn h_frame(fb: usize, u: usize, sizes: usize, r9: usize) 
         if u == 0 || !safe_read(u, &mut b) {
             return;
         }
-        let ctx = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap_or_default());
+        let ctx = u64_at(&b, 0x10);
         if b[0] != 2 || ctx == 0 || b[0x29] == 0 || b[0x2c] != 0 || !writable(u + 0x2c, 1) {
             return;
         }
@@ -525,42 +525,15 @@ fn draw_row(src: usize) {
     if !READY.load(Relaxed) || !MENU_ROW.load(Relaxed) {
         return;
     }
-    let w = crate::game::list_widget();
-    if w == 0 {
-        return;
-    }
-    let mut tail = [0u8; 0x10];
-    if !safe_read(src + 0xc38, &mut tail) {
-        return;
-    }
-    let l = *LIST.get_or_init(|| Box::leak(vec![0u8; 0x1000].into_boxed_slice()).as_mut_ptr() as usize);
+    let desc = match gpu_class() {
+        _ if kiln_preset().is_some() => DESC_KILN,
+        2 => DESC_NEW,
+        1 => DESC_OLD,
+        _ => DESC_UNKNOWN,
+    };
     let cur = REQUESTED.load(Relaxed);
-    // SAFETY: l is our own leaked 0x1000-byte buffer (game struct is 0xc48); the game draws its
-    // menu on one thread, so nothing else touches it concurrently.
-    unsafe {
-        let p = l as *mut u8;
-        std::ptr::write_bytes(p, 0, 0xc48);
-        for (i, (v, name)) in PRESETS.iter().enumerate() {
-            let e = p.add(i * 0x30);
-            (e as *mut u32).write_unaligned(*v);
-            (e.add(8) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(name));
-        }
-        *p.add(0xc00) = PRESETS.len() as u8;
-        (p.add(0xc08) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(b"DLSS Preset"));
-        let desc = match gpu_class() {
-            _ if kiln_preset().is_some() => DESC_KILN,
-            2 => DESC_NEW,
-            1 => DESC_OLD,
-            _ => DESC_UNKNOWN,
-        };
-        (p.add(0xc20) as *mut crate::game::UiStr).write_unaligned(crate::game::ui_str(desc));
-        std::ptr::copy_nonoverlapping(tail.as_ptr(), p.add(0xc38), 0x10);
-    }
-    let mut v = cur;
-    type W = unsafe extern "system" fn(usize, *mut u32) -> usize;
-    // SAFETY: the game's generic list widget with a correctly shaped list and a local value.
-    let _ = unsafe { std::mem::transmute::<usize, W>(w)(l, &mut v) };
-    if v != cur && PRESETS.iter().any(|(n, _)| *n == v) {
+    let list = crate::game::leaked_list(&LIST);
+    if let Some(v) = crate::game::draw_list(list, src, &PRESETS, b"DLSS Preset", desc, true, cur).filter(|v| *v != cur) {
         REQUESTED.store(v, SeqCst);
         crate::fg::set_ini("dlss_preset", &v.to_string(), "# DLSS preset: 0 = Auto, 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)");
         log(&format!("MENU: DLSS Preset -> {}", name_of(v)));

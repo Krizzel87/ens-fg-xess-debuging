@@ -48,6 +48,7 @@ mod layout;
 mod metering;
 mod mfg;
 mod patch;
+mod xess_unlock;
 
 type HMODULE = *mut c_void;
 type Pfn = usize;
@@ -87,6 +88,21 @@ fn safe_read(addr: usize, buf: &mut [u8]) -> bool {
     // SAFETY: RPM validates the source range; destination is our own buffer.
     let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const c_void, buf.as_mut_ptr() as *mut c_void, buf.len(), &mut n) };
     ok != 0 && n == buf.len()
+}
+/// The little-endian numbers at offset `o` of a Vulkan struct read as bytes.
+pub(crate) fn u32_at(b: impl AsRef<[u8]>, o: usize) -> u32 {
+    u32::from_le_bytes(b.as_ref()[o..o + 4].try_into().unwrap_or_default())
+}
+pub(crate) fn u64_at(b: impl AsRef<[u8]>, o: usize) -> u64 {
+    u64::from_le_bytes(b.as_ref()[o..o + 8].try_into().unwrap_or_default())
+}
+/// Runs `f` with DEPTH raised so anything Streamline resolves through our exports meanwhile
+/// goes to the real loader.
+pub(crate) fn in_sl<R>(f: impl FnOnce() -> R) -> R {
+    DEPTH.with(|d| d.set(d.get() + 1));
+    let r = f();
+    DEPTH.with(|d| d.set(d.get() - 1));
+    r
 }
 fn safe_read_u64(addr: usize) -> Option<u64> {
     let mut b = [0u8; 8];
@@ -303,28 +319,30 @@ struct Cfg {
     dlssg: bool,
     mfg_unlocker: bool,
     dlss_fg_unlocker: bool,
+    xess_fg_unlocker: bool,
     verbose: bool,
     ignore_crash_guard: bool,
 }
 
 /// Every setting with its comment; missing ones are appended to the ini (new installs get all).
-const INI_KEYS: [(&str, &str, &str); 18] = [
+const INI_KEYS: [(&str, &str, &str); 19] = [
     ("enabled", "1", "# enabled=0 makes the mod a plain pass-through to the system Vulkan loader"),
     ("frame_generation", "1", "# frame_generation=0 keeps Streamline loaded but never switches frame generation on"),
-    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards) (set by the graphics menu / hotkey)"),
-    ("fg_mode", "2", "# DLSS frame generation multiplier: 2..6 = 2x..6x (set by the graphics menu)"),
-    ("fsr", "1", "# fsr=0 never offers FSR frame generation (no extra GPU queues, AMD FidelityFX DLLs not loaded)"),
+    ("fg_backend", "0", "# frame generation: 0 = off, 1 = DLSS FG (GeForce RTX), 2 = FSR FG (most graphics cards), 3 = XeSS FG (set by the graphics menu / hotkey)"),
+    ("fg_mode", "2", "# frame generation multiplier for DLSS FG and XeSS FG: 2..6 = 2x..6x, as far as the graphics card can do it (set by the graphics menu)"),
+    ("fsr", "1", "# fsr=0 never offers FSR frame generation (AMD FidelityFX DLLs not loaded)"),
+    ("xess", "1", "# xess=0 never offers XeSS frame generation (ensxefg_bridge.dll and Intel's DLLs not loaded)"),
     ("fg_hotkey", "79", "# frame generation on/off key, hex virtual-key code (79 = F10)"),
     ("overlay", "0", "# FPS overlay top-left: game fps / shown fps (1 = shown)"),
     ("overlay_hotkey", "78", "# FPS overlay key, hex virtual-key code (78 = F9)"),
     ("dlss_preset", "0", "# DLSS preset: 0 = Auto (RTX 40+: M, L at Ultra Performance; RTX 20/30: K), 10 = J, 11 = K, 12 = L, 13 = M (set by the graphics menu)"),
     ("dlss_preset_menu", "1", "# dlss_preset_menu=0 hides the DLSS Preset row and leaves DLSS completely untouched"),
-    ("dlssg", "1", "# dlssg=0 does not load DLSS Frame Generation at all"),
-    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40) and hides its menu switch"),
+    ("dlssg", "1", "# dlssg=0 never offers DLSS frame generation (its Streamline plugin is not loaded)"),
+    ("mfg_unlocker", "1", "# mfg_unlocker=0 never loads MFG-Unlocker (only ever loaded on RTX 20 / 30 / 40, or with xess_fg_unlocker=1) and hides its menu switches"),
     ("dlss_fg_unlocker", "0", "# EXPERIMENTAL DLSS FG Unlocker: 1 = offer DLSS FG on RTX 20 / 30 and 3x - 6x on RTX 40; needs mfg_unlocker=1 (set by the graphics menu)"),
+    ("xess_fg_unlocker", "0", "# EXPERIMENTAL XeSS FG Unlocker: 1 = offer XeSS FG 3x - 6x on GeForce RTX; needs mfg_unlocker=1 (set by the graphics menu)"),
     ("verbose", "0", "# verbose=1 writes detailed logs (ens-fg.log, sl.log in this folder) for troubleshooting"),
     ("ignore_crash_guard", "0", "# ignore_crash_guard=1 loads Streamline even if the last session ended early"),
-    ("fg_tag_copy", "0", "# advanced: fg_tag_copy=1 lets Streamline copy depth/motion vectors right away"),
     ("fg_reflex", "1", "# advanced: let the mod run NVIDIA Reflex (needed by DLSS FG)"),
     ("fg_hud_tags", "1", "# advanced: fg_hud_tags=0 gives frame generation no separate HUD image (try it if another mod's on-screen UI flickers with FG on)"),
 ];
@@ -410,6 +428,7 @@ fn read_cfg(fg: &Path) -> Cfg {
         dlssg: get("dlssg", true),
         mfg_unlocker: get("mfg_unlocker", true),
         dlss_fg_unlocker: get("dlss_fg_unlocker", false),
+        xess_fg_unlocker: get("xess_fg_unlocker", false),
         verbose: get("verbose", false),
         ignore_crash_guard: get("ignore_crash_guard", false),
     }
@@ -503,6 +522,7 @@ const REQUIRED_FILES: [&str; 7] =
 /// A tool such as DLSS Swapper swaps the game's copy (also to an OLDER version, or back to the
 /// original): when the game's file changed since the last start (size or time, kept in
 /// ngx-sync.txt), the game's copy is used whatever its version, so the player's choice applies.
+/// An older one stays chosen (KEPT in ngx-sync.txt) when an update of this mod brings ours back.
 fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
     let record = fg.join("ngx-sync.txt");
     let before = std::fs::read_to_string(&record).unwrap_or_default();
@@ -513,14 +533,23 @@ fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
             continue;
         };
         let stamp = format!("{name} {} {}", meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0));
-        let known = before.lines().find(|l| l.starts_with(&format!("{name} ")));
-        let changed = known.is_some_and(|l| l.trim() != stamp);
+        const KEPT: &str = " chosen";
+        let known = before.lines().map(str::trim).find(|l| l.starts_with(&format!("{name} ")));
+        let changed = known.is_some_and(|l| l.trim_end_matches(KEPT) != stamp);
+        let kept = !changed && known.is_some_and(|l| l.ends_with(KEPT));
         let dst = fg.join(name);
         let (gv, ov) = (dlss::file_version(&src), dlss::file_version(&dst));
         // a change that could not be taken over (file in use, disk full) is seen again next time
-        let mut record_as = if changed && gv.is_none() { known.unwrap_or(&stamp).trim() } else { &stamp };
+        let chosen = format!("{stamp}{KEPT}");
+        let mut record_as = match known {
+            Some(k) if changed && gv.is_none() => k,
+            _ if kept || changed && (gv < ov || known.is_some_and(|l| l.ends_with(KEPT))) => &chosen,
+            _ => &stamp,
+        };
         let fmt = |v: Option<(u32, u32, u32, u32)>| v.map(|v| format!("{}.{}.{}.{}", v.0, v.1, v.2, v.3)).unwrap_or_else(|| "none".into());
-        if changed && gv.is_some() && gv != ov {
+        if kept && gv.is_some() && gv != ov {
+            log(&format!("{name}: the game's copy ({}) was chosen earlier (DLSS Swapper) -> using it instead of ours ({})", fmt(gv), fmt(ov)));
+        } else if changed && gv.is_some() && gv != ov {
             log(&format!("{name}: the game's copy changed since the last start (DLSS Swapper or a game update?) -> using it ({}) instead of ours ({})", fmt(gv), fmt(ov)));
         } else if dst.exists() && (gv.is_none() || gv <= ov) {
             log(&format!("{name}: using ours ({}), game has {}", fmt(ov), fmt(gv)));
@@ -534,7 +563,7 @@ fn sync_game_ngx_dlls(game: &Path, fg: &Path) {
                 let _ = std::fs::remove_file(&tmp);
                 log(&format!("{name}: copy into the mod folder failed ({e})"));
                 if changed {
-                    record_as = known.unwrap_or(&stamp).trim();
+                    record_as = known.unwrap_or(&stamp);
                 }
             }
         }
@@ -595,20 +624,14 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     // SAFETY: slInit has the documented signature; prefs and everything it points to
     // (paths, features, strings) outlive the call. SL copies what it keeps.
     let f: FnSlInit = unsafe { std::mem::transmute(sl_init) };
-    let r = DEPTH.with(|d| {
-        d.set(d.get() + 1);
-        let r = unsafe { f(&prefs, SL_SDK_VERSION) };
-        d.set(d.get() - 1);
-        r
-    });
+    let r = in_sl(|| unsafe { f(&prefs, SL_SDK_VERSION) });
     log(&format!("slInit -> {r} (0 = eOk), features={feats:?}"));
     if r != 0 {
         mfg::streamline_failed();
         return Err(format!("slInit failed with sl::Result {r}"));
     }
-    if cfg.dlssg {
-        fg::SL_MODULE.store(m as usize, std::sync::atomic::Ordering::SeqCst);
-    }
+    // also with dlssg=0: FSR FG, XeSS FG and the menu need the wrappers, only DLSS FG is missing
+    fg::SL_MODULE.store(m as usize, std::sync::atomic::Ordering::SeqCst);
     Ok(State { sl_gipa, sl_gdpa })
 }
 
@@ -668,7 +691,10 @@ fn state() -> &'static State {
             }
             // after a session that ended early with MFG-Unlocker it is not loaded, so Streamline
             // (FSR FG, RTX 40's own 2x) is not given up because of it
+            let allowed = cfg.mfg_unlocker;
             cfg.mfg_unlocker = mfg::start(cfg.mfg_unlocker, cfg.dlss_fg_unlocker, unclean == 1 && guard_had_mfg(&sentinel));
+            // (that note is about the DLSS FG Unlocker: without its row nothing could lift it)
+            xess_unlock::start(if gpu::unlocker_wanted() { cfg.mfg_unlocker } else { allowed }, cfg.xess_fg_unlocker);
             let with_mfg = mfg::will_load(fg, cfg.dlssg && cfg.mfg_unlocker);
             let guard = format!("Streamline active; removed 15 s after the game created its Vulkan device\r\nunclean={unclean}\r\nmfg={}\r\n", with_mfg as u32);
             if with_mfg {
@@ -872,12 +898,9 @@ pub(crate) unsafe fn game_gipa(instance: usize, name: *const c_char) -> Pfn {
     if sl == 0 {
         return unsafe { b_gipa(instance, name) };
     }
-    let r = DEPTH.with(|d| {
-        d.set(d.get() + 1);
+    let r = in_sl(|| {
         // SAFETY: Streamline's exported vkGetInstanceProcAddr, Vulkan calling convention.
-        let r = unsafe { std::mem::transmute::<Pfn, FnGipa>(sl)(instance, name) };
-        d.set(d.get() - 1);
-        r
+        unsafe { std::mem::transmute::<Pfn, FnGipa>(sl)(instance, name) }
     });
     let _ = catch_unwind(|| note_resolution("gipa", name, r));
     let n = name_str(name);
@@ -944,6 +967,7 @@ fn arm_guard_clear() {
 /// orderly shutdown (the game destroyed its Vulkan device): not a crash
 pub(crate) fn guard_clean_exit() {
     mfg::unmark();
+    xess_unlock::unmark();
     if let Some(p) = SENTINEL.get() {
         if std::fs::remove_file(p).is_ok() {
             log("game shut down cleanly before 15 s: crash guard cleared");
@@ -1026,12 +1050,9 @@ pub fn sl_device_proc(device: usize, name: &CStr) -> Pfn {
     if sl == 0 || device == 0 {
         return 0;
     }
-    DEPTH.with(|d| {
-        d.set(d.get() + 1);
+    in_sl(|| {
         // SAFETY: Streamline's vkGetDeviceProcAddr with a valid device and NUL-terminated name.
-        let r = unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name.as_ptr()) };
-        d.set(d.get() - 1);
-        r
+        unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name.as_ptr()) }
     })
 }
 
@@ -1062,6 +1083,8 @@ unsafe fn create_device_inner(pd: usize, ci: *const c_void, alloc: *const c_void
     log(&format!("vkCreateDevice -> {r}"));
     if r == 0 {
         let _ = catch_unwind(arm_guard_clear);
+        let dev = safe_read_u64(out as usize).unwrap_or(0) as usize;
+        let _ = catch_unwind(|| fg::xefg::device_created(pd, dev));
     }
     r
 }
@@ -1081,12 +1104,9 @@ pub(crate) unsafe fn game_gdpa(device: usize, name: *const c_char) -> Pfn {
     if sl == 0 || device == 0 {
         return unsafe { b_gdpa(device, name) };
     }
-    let r = DEPTH.with(|d| {
-        d.set(d.get() + 1);
+    let r = in_sl(|| {
         // SAFETY: Streamline's exported vkGetDeviceProcAddr.
-        let r = unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name) };
-        d.set(d.get() - 1);
-        r
+        unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name) }
     });
     let _ = catch_unwind(|| note_resolution("gdpa", name, r));
     let n = name_str(name);
@@ -1204,7 +1224,7 @@ pub extern "C" fn ens_fg_selftest() -> i32 {
         stabilize_extension_names(ci2.as_ptr() as usize);
         let untouched = arr2[1] == 0x10;
         log(&format!("SELFTEST createDevice names: moved={moved} names_ok={ok_names} bad_ptr_untouched={untouched}"));
-        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && metering::selftest() && mfg::selftest();
+        let fg_ok = fg::selftest() && fg::overlay::selftest() && fg::fsr::selftest() && dlss::selftest() && patch::selftest() && gpu::selftest() && metering::selftest() && mfg::selftest() && xess_unlock::selftest();
         // last: switches this process's export table for good
         let co_ok = coexist::selftest();
         if p != 0 && rc == 0 && moved && ok_names && untouched && fg_ok && co_ok { 0 } else { 1 }

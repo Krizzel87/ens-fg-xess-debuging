@@ -26,6 +26,50 @@ pub(super) fn put64(b: &mut [u8], o: usize, v: u64) {
     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+pub(super) const DEVICE_LOST: i32 = -4;
+static LOST: AtomicBool = AtomicBool::new(false);
+/// The graphics card gave up on the game's device (seen by `wait_idle`): nothing new may be made on
+/// it, the driver can crash in that.
+pub(super) fn lost() -> bool {
+    LOST.load(SeqCst)
+}
+
+/// Waits until the game's device is idle: the call's result, None without the Vulkan functions.
+pub(super) fn wait_idle() -> Option<i32> {
+    let v = Vk::get()?;
+    let t = std::time::Instant::now();
+    let r = vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+    #[cfg(feature = "testhooks")]
+    let r = super::testhooks::lost_device(r);
+    let ms = t.elapsed().as_millis();
+    if r == DEVICE_LOST && !LOST.swap(true, SeqCst) {
+        log(&format!("GPU: the graphics device is lost (vkDeviceWaitIdle -> {r} after {ms} ms): the graphics card stopped with an error, the game has to end"));
+    } else if r != 0 && r != DEVICE_LOST || ms >= 500 {
+        log(&format!("GPU: vkDeviceWaitIdle -> {r} after {ms} ms"));
+    }
+    Some(r)
+}
+
+/// Is the device lost? Never waits (vkGetFenceStatus on a fence of our own).
+pub(super) fn check_lost() -> bool {
+    static FENCE: Mutex<(usize, u64)> = Mutex::new((0, 0));
+    if let (false, Some(v), Ok(mut g)) = (lost(), Vk::get(), FENCE.lock()) {
+        if g.0 != v.dev {
+            let ci = [8u64, 0, 0]; // VkFenceCreateInfo
+            let mut f = 0u64;
+            let r = vk!(v.create_fence, fn(usize, *const u64, usize, *mut u64) -> i32, v.dev, ci.as_ptr(), 0, &mut f);
+            *g = if r == 0 { (v.dev, f) } else { (0, 0) };
+            if r == DEVICE_LOST {
+                LOST.store(true, SeqCst);
+            }
+        }
+        if g.0 != 0 && vk!(v.fence_status, fn(usize, u64) -> i32, v.dev, g.1) == DEVICE_LOST {
+            LOST.store(true, SeqCst);
+        }
+    }
+    lost()
+}
+
 pub(super) struct Vk {
     pub dev: usize,
     pub create_shader: usize,
@@ -41,6 +85,7 @@ pub(super) struct Vk {
     pub bind_sets: usize,
     pub push: usize,
     pub dispatch: usize,
+    pub dispatch_indirect: usize,
     pub barrier: usize,
     pub create_cpool: usize,
     pub alloc_cmds: usize,
@@ -93,6 +138,7 @@ impl Vk {
                 bind_sets: g(c"vkCmdBindDescriptorSets"),
                 push: g(c"vkCmdPushConstants"),
                 dispatch: g(c"vkCmdDispatch"),
+                dispatch_indirect: g(c"vkCmdDispatchIndirect"),
                 barrier: g(c"vkCmdPipelineBarrier"),
                 create_cpool: g(c"vkCreateCommandPool"),
                 alloc_cmds: g(c"vkAllocateCommandBuffers"),
@@ -122,7 +168,7 @@ impl Vk {
             };
             let all = [
                 v.create_shader, v.destroy_shader, v.create_dsl, v.create_playout, v.create_compute, v.create_sampler, v.create_dpool, v.alloc_sets,
-                v.update_sets, v.bind_pipeline, v.bind_sets, v.push, v.dispatch, v.barrier, v.create_cpool, v.alloc_cmds, v.begin, v.end, v.reset_cmd,
+                v.update_sets, v.bind_pipeline, v.bind_sets, v.push, v.dispatch, v.dispatch_indirect, v.barrier, v.create_cpool, v.alloc_cmds, v.begin, v.end, v.reset_cmd,
                 v.create_fence, v.fence_status, v.wait_fences, v.reset_fences, v.create_sem, v.submit, v.wait_idle, v.get_queue, v.create_image,
                 v.destroy_image, v.mem_req, v.alloc_mem, v.free_mem, v.bind_mem, v.create_view, v.destroy_view, v.create_buffer, v.buf_req, v.bind_buf,
                 v.update_buffer,
@@ -169,7 +215,7 @@ pub(super) fn make_image(v: &Vk, w: u32, h: u32, format: u32, usage: u32) -> Opt
     let mut out = Img { image: img, w, h, ..Default::default() };
     let mut req = [0u8; 0x18];
     vk!(v.mem_req, fn(usize, u64, *mut u8), v.dev, img, req.as_mut_ptr());
-    let bits = u32::from_le_bytes(req[0x10..0x14].try_into().unwrap_or_default());
+    let bits = u32_at(&req, 0x10);
     let Some(mt) = super::hud::mem_type(bits) else {
         log("GPU: no device-local memory type");
         free_image(v, out);
@@ -240,7 +286,7 @@ pub(super) fn make_buffer(v: &Vk, size: u64, usage: u32) -> Option<u64> {
     }
     let mut req = [0u8; 0x18];
     vk!(v.buf_req, fn(usize, u64, *mut u8), v.dev, buf, req.as_mut_ptr());
-    let mt = super::hud::mem_type(u32::from_le_bytes(req[0x10..0x14].try_into().ok()?))?;
+    let mt = super::hud::mem_type(u32_at(&req, 0x10))?;
     let mut ai = [0u8; 0x20];
     put32(&mut ai, 0, 5);
     ai[0x10..0x18].copy_from_slice(&req[0..8]);
@@ -532,6 +578,17 @@ impl Ring {
     /// End + submit slot `i` on `queue`, waiting `wait` semaphores (all stages) and signalling
     /// this slot's semaphore if `signal`. Returns the vkQueueSubmit result.
     pub fn submit(&mut self, v: &Vk, i: usize, queue: usize, wait: &[u64], signal: bool) -> i32 {
+        let own = [self.sems[i]];
+        self.submit_with(v, i, queue, wait, if signal { &own } else { &[] })
+    }
+
+    /// Does the GPU still work on slot `i`?
+    pub fn busy(&self, v: &Vk, i: usize) -> bool {
+        self.pending[i] && vk!(v.fence_status, fn(usize, u64) -> i32, v.dev, self.fences[i]) != 0
+    }
+
+    /// Like `submit`, signalling the given semaphores.
+    pub fn submit_with(&mut self, v: &Vk, i: usize, queue: usize, wait: &[u64], signal: &[u64]) -> i32 {
         let cmd = self.cmds[i];
         let r = vk!(v.end, fn(usize) -> i32, cmd);
         if r != 0 {
@@ -545,10 +602,8 @@ impl Ring {
         put64(&mut si, 0x20, stages.as_ptr() as u64);
         put32(&mut si, 0x28, 1);
         put64(&mut si, 0x30, &cmd as *const usize as u64);
-        if signal {
-            put32(&mut si, 0x38, 1);
-            put64(&mut si, 0x40, &self.sems[i] as *const u64 as u64);
-        }
+        put32(&mut si, 0x38, signal.len() as u32);
+        put64(&mut si, 0x40, signal.as_ptr() as u64);
         let r = vk!(v.submit, fn(usize, u32, *const u8, u64) -> i32, queue, 1, si.as_ptr(), self.fences[i]);
         self.pending[i] = r == 0;
         r

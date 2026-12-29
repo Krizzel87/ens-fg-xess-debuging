@@ -4,6 +4,33 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
+## [1.3.0] - 2026-12-29
+
+### Added
+- Intel XeSS Frame Generation as a third choice in Settings > Graphics > Frame Generation. It can be
+  switched to and from DLSS FG and FSR FG at any time, without a restart. 2x on NVIDIA and AMD, 2x - 4x
+  on Intel Arc. It uses Intel's XeLL for low latency, with a menu row "XeLL Frame Limit" of its own.
+  Thanks to Krizzel87, who wrote it.
+- Experimental: "XeSS FG Unlocker" switch, only shown with XeSS FG selected on a GeForce RTX card: XeSS
+  FG 3x - 6x. Off by default. It uses MFG-Unlocker 1.8.1 by dashdogy, which is included. If a mode does
+  not work, XeSS FG goes back to 2x.
+
+### Fixed
+- DLSS FG: lists in the settings left traces when scrolling, at every multiplier.
+- FSR FG: the game could crash when the window size changed.
+- FSR FG: the game could freeze when its window was dragged to another screen.
+- FSR FG: the game could freeze while another program with FSR frame generation was running.
+- SDR: after a change of the window size, frame generation could be given a wrong picture as the one
+  without the UI.
+- When the graphics driver stops with an error while the window or the frame generation changes, the
+  mod passes the error on to the game. It used to go on, and the game crashed inside the driver.
+- `dlssg=0` in `ens-fg.ini` switched off all frame generation and the hotkeys, not only DLSS FG.
+- A DLSS version older than the mod's, chosen with DLSS Swapper, was replaced again by the next update
+  of this mod. (After this update: choose another version, start the game once, then choose yours again.)
+- With `frame_generation=0` or `dlssg=0`, quitting twice within 15 seconds of the start counted as crashes.
+- When NVIDIA Streamline refuses to switch DLSS FG on, it is asked once a second instead of every
+  frame. After too many errors the F9 / F10 keys and the game's own Reflex setting keep working.
+
 ## [1.2.5] - 2026-12-28
 
 ### Fixed

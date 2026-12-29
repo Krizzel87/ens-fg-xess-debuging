@@ -32,7 +32,6 @@ struct Real {
     scaling: Option<[u32; 3]>,
 }
 
-const ST_SWAPCHAIN_CI: u32 = 1_000_001_000;
 const ST_PRESENT_SCALING: u32 = 1_000_275_004;
 
 /// The present scaling struct in a pNext chain (bounded walk, every read checked).
@@ -46,11 +45,11 @@ fn scaling_in_chain(first: u64) -> Option<[u32; 3]> {
         if !safe_read(next, &mut h) {
             break;
         }
-        let u = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap_or_default());
+        let u = |o: usize| u32_at(&h, o);
         if u(0) == ST_PRESENT_SCALING {
             return Some([u(0x10), u(0x14), u(0x18)]);
         }
-        next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+        next = u64_at(&h, 8) as usize;
     }
     None
 }
@@ -63,15 +62,11 @@ fn scaling_in_chain(first: u64) -> Option<[u32; 3]> {
 /// So a create that names an oldSwapchain with present scaling and has none itself gets the old
 /// one's scaling: at the screen's own size it changes nothing on screen. `buf` / `st` hold the
 /// changed create info and the added struct; returns the create info to pass down.
-pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4]) -> *const c_void {
+pub fn keep_old_scaling(ci: *const c_void, buf: &mut SwapchainInfo, st: &mut [u64; 4]) -> *const c_void {
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: buf is 0x68 bytes; safe_read validates the source range.
-        let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, 0x68) };
-        if ci.is_null() || !safe_read(ci as usize, b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != ST_SWAPCHAIN_CI {
-            return ci;
-        }
-        let old = buf[12]; // oldSwapchain @0x60
-        if old == 0 || scaling_in_chain(buf[1]).is_some() {
+        let Some(info) = SwapchainInfo::read(ci) else { return ci };
+        let old = info.old;
+        if old == 0 || scaling_in_chain(info.next).is_some() {
             return ci;
         }
         let Some(s) = LIVE.lock().ok().and_then(|g| g.iter().find(|r| r.handle == old).and_then(|r| r.scaling)) else {
@@ -79,15 +74,16 @@ pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4
         };
         // VkSwapchainPresentScalingCreateInfoEXT: sType, pNext, scalingBehavior, presentGravityX, presentGravityY
         st[0] = ST_PRESENT_SCALING as u64;
-        st[1] = buf[1];
+        st[1] = info.next;
         st[2] = s[0] as u64 | ((s[1] as u64) << 32);
         st[3] = s[2] as u64;
-        buf[1] = st.as_ptr() as u64;
+        *buf = info;
+        buf.next = st.as_ptr() as u64;
         log(&format!(
             "FG: new swap-chain replaces {old:#x}, which had present scaling (behaviour {:#x}, gravity {:#x}/{:#x}): kept for the new one (the driver refuses the change)",
             s[0], s[1], s[2]
         ));
-        buf.as_ptr() as *const c_void
+        buf.as_ptr()
     }))
     .unwrap_or(ci)
 }
@@ -145,17 +141,9 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
         if handle == 0 {
             return;
         }
-        // VkSwapchainCreateInfoKHR: surface @0x18, oldSwapchain @0x60
-        let mut b = [0u8; 0x68];
-        let (surface, old, scaling) = if safe_read(ci as usize, &mut b) {
-            (
-                u64::from_le_bytes(b[0x18..0x20].try_into().unwrap_or_default()),
-                u64::from_le_bytes(b[0x60..0x68].try_into().unwrap_or_default()),
-                scaling_in_chain(u64::from_le_bytes(b[8..16].try_into().unwrap_or_default())),
-            )
-        } else {
-            (0, 0, None)
-        };
+        let info = SwapchainInfo::read(ci).unwrap_or_default();
+        let (surface, old, scaling) = (info.surface, info.old, scaling_in_chain(info.next));
+        uikeep::real_created(handle, &info);
         let live = match LIVE.lock() {
             Ok(mut g) => {
                 g.retain(|r| r.handle != handle);
@@ -179,8 +167,8 @@ pub fn pnext_types(first: u64) -> Vec<u32> {
         if !safe_read(next, &mut h) {
             break;
         }
-        chain.push(u32::from_le_bytes(h[0..4].try_into().unwrap_or_default()));
-        next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+        chain.push(u32_at(&h, 0));
+        next = u64_at(&h, 8) as usize;
     }
     chain
 }
@@ -227,17 +215,14 @@ fn note_failed(ci: *const c_void, r: i32, via: &'static str) {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let mut b = [0u8; 0x68];
-        if ci.is_null() || !safe_read(ci as usize, &mut b) {
+        let Some(i) = SwapchainInfo::read(ci) else {
             log(&format!("FG: real vkCreateSwapchainKHR through {via} FAILED ({r}), failure {n} in a row"));
             return;
-        }
-        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
-        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
-        let chain = pnext_types(u64_at(8));
+        };
+        let chain = pnext_types(i.next);
         log(&format!(
             "FG: real vkCreateSwapchainKHR through {via} FAILED ({r} = {}), failure {n} in a row: flags {:#x}, surface {:#x}, images {}, format {}, colour space {}, {}x{}, usage {:#x}, present mode {}, oldSwapchain {:#x}, pNext sTypes {chain:?}",
-            vk_result_name(r), u32_at(0x10), u64_at(0x18), u32_at(0x20), u32_at(0x24), u32_at(0x28), u32_at(0x2c), u32_at(0x30), u32_at(0x38), u32_at(0x58), u64_at(0x60)
+            vk_result_name(r), i.flags, i.surface, i.min_images, i.format, i.colour_space, i.w, i.h, i.usage, i.present_mode, i.old
         ));
     }));
 }
@@ -285,6 +270,7 @@ pub fn note_destroyed(handle: u64) {
     if handle == 0 {
         return;
     }
+    let _ = catch_unwind(|| uikeep::real_destroyed(handle));
     let known = match LIVE.lock() {
         Ok(mut g) => {
             let n = g.len();
@@ -336,7 +322,7 @@ macro_rules! pair {
         static $rc: AtomicUsize = AtomicUsize::new(0);
         static $rd: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "system" fn $c(dev: usize, ci: *const c_void, al: *const c_void, out: *mut u64) -> i32 {
-            let mut buf = [0u64; 13];
+            let mut buf = SwapchainInfo::default();
             let mut st = [0u64; 4];
             let ci = if on_game_surface(ci) { keep_old_scaling(ci, &mut buf, &mut st) } else { ci };
             // SAFETY: the real function this lookup path returned (non-zero: the wrapper is only
@@ -362,6 +348,81 @@ macro_rules! pair {
 pair!(c_dev, d_dev, RC_DEV, RD_DEV, "vkGetDeviceProcAddr");
 pair!(c_inst, d_inst, RC_INST, RD_INST, "vkGetInstanceProcAddr");
 
+// What Streamline shows and submits, for uikeep.rs (the UI on DLSS FG's generated frames).
+static R_PRESENT: AtomicUsize = AtomicUsize::new(0);
+static R_SUBMIT2: AtomicUsize = AtomicUsize::new(0);
+static R_IMAGES: AtomicUsize = AtomicUsize::new(0);
+static R_QUEUE: AtomicUsize = AtomicUsize::new(0);
+/// Presents from Streamline (the game's thread or DLSS-G's own) that have not returned yet.
+static PRESENTING: AtomicU32 = AtomicU32::new(0);
+/// Waits until none is under way, at most `patience`.
+pub(super) fn presents_done(patience: std::time::Duration) -> bool {
+    let t = std::time::Instant::now();
+    while PRESENTING.load(SeqCst) != 0 {
+        if t.elapsed() >= patience {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+unsafe extern "system" fn r_present(queue: usize, info: *const c_void) -> i32 {
+    uikeep::real_present(queue, info);
+    PRESENTING.fetch_add(1, SeqCst);
+    // SAFETY: the real function (stored before the wrapper is handed out), the caller's arguments.
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(R_PRESENT.load(SeqCst))(queue, info) };
+    PRESENTING.fetch_sub(1, SeqCst);
+    #[cfg(feature = "testhooks")]
+    test_metering(info);
+    uikeep::real_presented(info);
+    r
+}
+/// Off-screen test: the driver meters flips only for a window that is really on the screen. With
+/// ENS_METERING set it seems to do so here too, and Streamline hands over a frame's images as one batch.
+#[cfg(feature = "testhooks")]
+fn test_metering(info: *const c_void) {
+    if std::env::var_os("ENS_METERING").is_none() {
+        return;
+    }
+    let mut next = safe_read_u64(info as usize + 8).unwrap_or(0) as usize;
+    for _ in 0..8 {
+        let mut b = [0u8; 0x18];
+        if next == 0 || !safe_read(next, &mut b) {
+            return;
+        }
+        if u32_at(&b, 0) == uikeep::ST_PRESENT_CONFIG {
+            // SAFETY: VkSetPresentConfigNV.presentConfigFeedback, which the driver has just written.
+            unsafe { ((next + 0x14) as *mut u32).write(0) };
+        }
+        next = u64_at(&b, 8) as usize;
+    }
+}
+unsafe extern "system" fn r_submit2(queue: usize, n: u32, infos: *const c_void, fence: u64) -> i32 {
+    uikeep::on_submit(n, infos);
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32, *const c_void, u64) -> i32>(R_SUBMIT2.load(SeqCst))(queue, n, infos, fence) }
+}
+unsafe extern "system" fn r_images(dev: usize, sc: u64, count: *mut u32, images: *mut u64) -> i32 {
+    // SAFETY: as above.
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u64, *mut u32, *mut u64) -> i32>(R_IMAGES.load(SeqCst))(dev, sc, count, images) };
+    if r == 0 && !images.is_null() {
+        let _ = catch_unwind(|| {
+            let mut n = [0u8; 4];
+            if safe_read(count as usize, &mut n) {
+                let n = u32::from_le_bytes(n).min(16) as usize;
+                let list: Vec<u64> = (0..n).filter_map(|k| safe_read_u64(images as usize + k * 8)).collect();
+                uikeep::real_images(sc, &list);
+            }
+        });
+    }
+    r
+}
+unsafe extern "system" fn r_queue(dev: usize, family: u32, index: u32, out: *mut usize) {
+    // SAFETY: as above.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32, u32, *mut usize)>(R_QUEUE.load(SeqCst))(dev, family, index, out) };
+    let _ = catch_unwind(|| uikeep::note_queue(safe_read_u64(out as usize).unwrap_or(0) as usize, family));
+}
+
 /// Wraps the result of a non-game lookup (Streamline / FidelityFX asking the real loader).
 /// `instance_path` = it came from vkGetInstanceProcAddr. Anything else is returned unchanged.
 pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usize {
@@ -376,6 +437,10 @@ pub fn wrap_lookup(name: *const c_char, real: usize, instance_path: bool) -> usi
             (b"vkDestroySwapchainKHR", false) => (&RD_DEV, d_dev as *const () as usize),
             (b"vkCreateSwapchainKHR", true) => (&RC_INST, c_inst as *const () as usize),
             (b"vkDestroySwapchainKHR", true) => (&RD_INST, d_inst as *const () as usize),
+            (b"vkQueuePresentKHR", false) => (&R_PRESENT, r_present as *const () as usize),
+            (b"vkQueueSubmit2", false) => (&R_SUBMIT2, r_submit2 as *const () as usize),
+            (b"vkGetSwapchainImagesKHR", false) => (&R_IMAGES, r_images as *const () as usize),
+            (b"vkGetDeviceQueue", false) => (&R_QUEUE, r_queue as *const () as usize),
             (b"vkEnumerateDeviceExtensionProperties", true) => return crate::metering::wrap(real),
             _ => return real,
         };
@@ -424,9 +489,7 @@ pub fn destroy_orphans(keep: &[u64], why: &str) -> usize {
         log("FG: real swap-chains still alive but no real vkDestroySwapchainKHR known -> left alone");
         return 0;
     }
-    if let Some(v) = gpu::Vk::get() {
-        gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-    }
+    gpu::wait_idle();
     let now = crate::ms_since_start() as u64;
     for r in &orphans {
         log(&format!(

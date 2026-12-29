@@ -22,8 +22,6 @@ use super::*;
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static DEAD: AtomicBool = AtomicBool::new(false);
-/// swap-chain was created with TRANSFER_DST, so the present-barrier path may draw into it
-pub static SWAP_HAS_DST: AtomicBool = AtomicBool::new(false);
 /// FRAME_NO of the frame whose overlay already went into the UI image
 static DRAWN_UI: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -192,7 +190,7 @@ fn make_buffer(d: &Dev) -> Option<u64> {
     }
     let mut req = [0u8; 0x18];
     in_sl(|| unsafe { std::mem::transmute::<usize, FReq>(d.buf_req)(d.dev, buf, req.as_mut_ptr()) });
-    let bits = u32::from_le_bytes(req[0x10..0x14].try_into().ok()?);
+    let bits = u32_at(&req, 0x10);
     let mt = mem_type(bits)?;
     let mut ai = [0u8; 0x20];
     ai[0..4].copy_from_slice(&5u32.to_le_bytes());
@@ -434,14 +432,14 @@ fn blend(cmd: usize, ui_img: u64, layout: u32, screen_w: u32, screen_h: u32, rs:
 
 /// Swap-chain path: the game is about to transition `image` from `old` to PRESENT_SRC_KHR.
 pub fn on_present_barrier(cmd: usize, image: u64, old: u32) {
-    if !visible() || old == 0 || !SWAP_HAS_DST.load(Relaxed) || DRAWN_UI.load(Relaxed) == FRAME_NO.load(Relaxed) {
+    if !visible() || old == 0 || !SWAP.has_dst.load(Relaxed) || DRAWN_UI.load(Relaxed) == FRAME_NO.load(Relaxed) {
         return;
     }
-    let (w, h) = (super::hud::SWAP_W.load(Relaxed), super::hud::SWAP_H.load(Relaxed));
+    let (w, h) = SWAP.size();
     if w == 0 || h == 0 {
         return;
     }
-    if catch_unwind(|| record(cmd, image, old, SWAP_FMT.load(Relaxed), false, w, h)).is_err() {
+    if catch_unwind(|| record(cmd, image, old, SWAP.format(), false, w, h)).is_err() {
         die("panic while recording (caught)");
     }
 }

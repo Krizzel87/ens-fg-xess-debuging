@@ -7,6 +7,9 @@
 //! Reflex setting works exactly as it does without the mod.
 //! Game builds without their own Reflex: the mod drives it all the time.
 //!
+//! With XeSS FG it is Intel's XeLL (always on in the bridge, also after XeSS FG is set to Off,
+//! until another output is made); the game's FPS limit goes there.
+//!
 //! All four calls take the swap-chain. A FidelityFX swap-chain handle is not one the driver
 //! knows, so with FSR FG they must never reach it, whoever drives Reflex.
 //!
@@ -41,6 +44,12 @@ static GAME_MODE: Mutex<Option<GameMode>> = Mutex::new(None);
 /// what Streamline's Reflex is set to: (mode 0 off / 1 on / 2 boost, frame limit in us)
 static APPLIED: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
+/// The game's own FPS limit in rendered frames per second (0 = none), for XeLL.
+pub(crate) fn game_limit() -> u32 {
+    let us = GAME_MODE.lock().ok().and_then(|g| *g).map_or(0, |g| g.min_interval_us);
+    1_000_000u32.checked_div(us).unwrap_or(0)
+}
+
 /// The game drives Reflex itself.
 fn native() -> bool {
     O_SLEEP.load(Relaxed) != 0
@@ -48,7 +57,7 @@ fn native() -> bool {
 
 /// Streamline drives Reflex now (the mod sleeps and sends markers).
 pub fn mod_drives() -> bool {
-    !native() || (cfg().reflex && (effective_backend() != 0 || fsr::active()))
+    !native() || (cfg().reflex && (matches!(effective_backend(), Backend::Dlss | Backend::Fsr) || fsr::active()))
 }
 
 /// The sleep mode belongs to one swap-chain, and Streamline does not carry it over to a new one.
@@ -57,9 +66,10 @@ pub(super) fn new_swapchain() {
     REAPPLY.store(true, SeqCst);
 }
 
-/// The driver must not see this swap-chain handle (FidelityFX's, or one already destroyed).
+/// The driver must not see this swap-chain handle (FidelityFX's, the XeSS FG bridge's, or one
+/// already destroyed).
 fn foreign(sc: u64) -> bool {
-    catch_unwind(|| fsr::owns(sc) || is_dead(sc)).unwrap_or(false)
+    xefg::owns(sc) || catch_unwind(|| fsr::owns(sc) || is_dead(sc)).unwrap_or(false)
 }
 
 pub fn wrap(name: &str, r: usize) -> Option<usize> {
@@ -83,7 +93,7 @@ unsafe extern "system" fn w_mode(dev: usize, sc: u64, info: *const c_void) -> i3
         // minimumIntervalUs @0x18 (null info = off)
         let mut b = [0u8; 0x1c];
         let ok = !info.is_null() && safe_read(info as usize, &mut b);
-        let u = |o: usize| if ok { u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default()) } else { 0 };
+        let u = |o: usize| if ok { u32_at(&b, o) } else { 0 };
         if let Ok(mut g) = GAME_MODE.lock() {
             *g = Some(GameMode { dev, sc, on: u(0x10), boost: u(0x14), min_interval_us: u(0x18) });
         }
@@ -99,7 +109,7 @@ unsafe extern "system" fn w_mode(dev: usize, sc: u64, info: *const c_void) -> i3
 fn signal_now(dev: usize, info: *const c_void) -> bool {
     // sType @0, pNext @8, signalSemaphore @0x10, value @0x18
     let mut b = [0u8; 0x20];
-    if info.is_null() || !safe_read(info as usize, &mut b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != ST_SLEEP_INFO {
+    if info.is_null() || !safe_read(info as usize, &mut b) || u32_at(&b, 0) != ST_SLEEP_INFO {
         return false;
     }
     static SIGNAL: OnceLock<usize> = OnceLock::new();
@@ -120,8 +130,8 @@ fn signal_now(dev: usize, info: *const c_void) -> bool {
     let si = SignalInfo {
         s_type: ST_SEMAPHORE_SIGNAL_INFO,
         next: 0,
-        semaphore: u64::from_le_bytes(b[0x10..0x18].try_into().unwrap_or_default()),
-        value: u64::from_le_bytes(b[0x18..0x20].try_into().unwrap_or_default()),
+        semaphore: u64_at(&b, 0x10),
+        value: u64_at(&b, 0x18),
     };
     // SAFETY: the real vkSignalSemaphore of this device; the struct outlives the call; semaphore
     // and value are the ones the game just asked the driver to signal.
