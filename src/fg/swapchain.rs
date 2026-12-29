@@ -316,7 +316,7 @@ fn destroy_leftovers(dev: usize, alloc: *const c_void, why: &str) {
 }
 
 /// The real swap-chain an old FidelityFX swap-chain left holding the window (see
-/// fsr::teardown_keep_window), if it belongs to `dev`; one of another device is destroyed.
+/// fsr::teardown), if it belongs to `dev`; one of another device is destroyed.
 fn take_real_old(dev: usize) -> Option<(usize, u64)> {
     let (d, sc) = fsr::take_retired()?;
     if d == dev {
@@ -402,6 +402,10 @@ pub(super) fn flush_deferred(why: &str) {
 pub(super) unsafe extern "system" fn w_destroy_surface(instance: usize, surface: u64, alloc: *const c_void) {
     // the game is quitting: the last moment at which everything DLSS-G needs still exists
     if realsc::is_game_surface(surface) {
+        if fsr::stopping() && !fsr::teardown(0, "", fsr::PATIENCE_END) {
+            log("FSR: its last images never got to the screen: the window surface is not destroyed");
+            return;
+        }
         let _ = catch_unwind(|| release_dlssg("the game destroys the window surface"));
     }
     // a swap-chain must be destroyed before its surface
@@ -428,7 +432,7 @@ pub(super) unsafe extern "system" fn w_destroy_swapchain(dev: usize, sc: u64, al
     if fsr::owns(sc) {
         let _ = catch_unwind(|| dead_take(sc));
         // its real swap-chain keeps the window until the game's next swap-chain takes it over
-        fsr::teardown_keep_window(dev, "the game destroyed its swap-chain");
+        fsr::teardown(dev, "the game destroyed its swap-chain", fsr::PATIENCE);
         return;
     }
     if sc != 0 && catch_unwind(|| dead_take(sc)).unwrap_or(false) {
@@ -512,6 +516,22 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
     // what is passed on: the game's description, with our changes once there are any
     let mut info = game_info.unwrap_or_default();
     let mut changed = false;
+    // DLSS FG's last images may be stuck for as long as this call lasts (see fsr::PATIENCE): the game
+    // destroys the old swap-chain after a refusal and asks for a new one at its next frame
+    let refuse = |why: &str| {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Relaxed) % 100 == 0 {
+            log(&format!("FG: no new swap-chain yet, {why}: the game has to ask again"));
+        }
+        if !out.is_null() && crate::writable(out as usize, 8) {
+            // SAFETY: the game's output pointer for the new handle, checked writable.
+            unsafe { out.write_unaligned(0) };
+        }
+        -3 // VK_ERROR_INITIALIZATION_FAILED
+    };
+    if !realsc::presents_done(fsr::PATIENCE) {
+        return refuse("DLSS FG's last images are not on the screen");
+    }
     // the game's window surface: the real swap-chain book-keeping only looks at swap-chains on it
     let _ = catch_unwind(|| realsc::note_game_surface(info.surface));
     // DLSS-G guide: frame generation must be off while the swap-chain is re-created
@@ -568,7 +588,7 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         return give_up();
     }
     let mut switching = false;
-    // the real swap-chain of a FidelityFX swap-chain the game dropped (fsr::teardown_keep_window):
+    // the real swap-chain of a FidelityFX swap-chain the game dropped (fsr::teardown):
     // the new swap-chain takes the window over from it, then it is destroyed
     let mut real_old: Option<(usize, u64)> = None;
     // FSR FG: FidelityFX makes the swap-chain (or a switch away from FidelityFX is due). A window
@@ -581,17 +601,28 @@ pub(super) unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c
         let old = info.old;
         let want_ffx = catch_unwind(|| wanted_output() == Output::FidelityFX).unwrap_or(false);
         let old_ffx = fsr::owns(old);
-        if want_ffx || old_ffx {
+        if want_ffx || old_ffx || fsr::stopping() {
             switching = true;
-            log_swapchain_state(&format!(
-                "backend switch towards {}: before; game's create names oldSwapchain {old:#x}, pNext sTypes {:?}",
-                if want_ffx { "FidelityFX" } else { "Streamline" },
-                realsc::pnext_types(info.next)
-            ));
+            // not at each of the game's attempts while the old one is still on its way out
+            if !fsr::stopping() {
+                log_swapchain_state(&format!(
+                    "backend switch towards {}: before; game's create names oldSwapchain {old:#x}, pNext sTypes {:?}",
+                    if want_ffx { "FidelityFX" } else { "Streamline" },
+                    realsc::pnext_types(info.next)
+                ));
+            }
             // FidelityFX's own threads still submit and present until it is torn down: stop them
             // before waiting for the device (vkDeviceWaitIdle needs every queue left alone)
-            if old_ffx {
-                fsr::teardown_keep_window(dev, "the game re-creates its swap-chain");
+            if (old_ffx || fsr::stopping()) && !fsr::teardown(dev, "the game re-creates its swap-chain", fsr::PATIENCE) {
+                // the game's own destroy of the old one does nothing then
+                if old_ffx {
+                    dead_add(old);
+                    live_remove(old);
+                }
+                if gpu::check_lost() {
+                    return give_up();
+                }
+                return refuse("FSR FG's last images are not on the screen");
             }
             if gpu::wait_idle() == Some(gpu::DEVICE_LOST) {
                 // the old FidelityFX one is gone, the game's own destroy of it does nothing then

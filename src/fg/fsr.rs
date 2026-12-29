@@ -20,6 +20,8 @@
 //! a normal Streamline swap-chain again. Nothing here may take the game down.
 use super::gpu::{self, vk, Desc, Ring, Vk};
 use super::*;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 const DLL_LOADER: &str = "amd_fidelityfx_loader_vk.dll";
 const DLL_FG: &str = "amd_fidelityfx_framegeneration_vk.dll";
@@ -339,18 +341,11 @@ unsafe extern "system" fn x_create_sc(dev: usize, ci: *const c_void, al: *const 
 // Destroying a swap-chain and then creating the next one WITHOUT oldSwapchain can leave the
 // window busy for good (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR on every later create, e.g. after a
 // switch to windowed mode while FSR FG was on). So when the game drops a FidelityFX swap-chain,
-// FidelityFX's destroy of its REAL swap-chain is held back (`teardown_keep_window`); the next
+// FidelityFX's destroy of its REAL swap-chain is held back (`teardown`); the next
 // swap-chain, FidelityFX or Streamline, takes the window over from it as oldSwapchain and it is
 // destroyed right after (fg.rs). Device / surface destroy flush it first.
 static KEEP_REAL: AtomicBool = AtomicBool::new(false);
 static RETIRED: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-
-/// `teardown`, but the real swap-chain under the FidelityFX one stays alive (see above).
-pub fn teardown_keep_window(dev: usize, why: &str) {
-    KEEP_REAL.store(true, SeqCst);
-    teardown(dev, why);
-    KEEP_REAL.store(false, SeqCst);
-}
 
 /// The held-back real swap-chain handle (0 = none; log only, never waits).
 pub fn retired_handle() -> String {
@@ -1067,6 +1062,7 @@ fn create_chain_inner(dev: usize, ci: &SwapchainInfo) -> Option<u64> {
         *g = Some(Chain { handle: sc, sc_ctx, fg_ctx, f: fs, w, h, hudless, fmt, frame_id: 0, last_count: 0, last_present: None, gen_logged: 0 });
     }
     CHAIN_HANDLE.store(sc, SeqCst);
+    let _ = stopper();
     ERRORS.store(0, SeqCst);
     if hdr_cs && set_hdr_fn != 0 {
         let (meta, from_game) = hdr_meta_for_new_chain();
@@ -1118,30 +1114,112 @@ unsafe extern "C" fn fg_callback(params: *mut Header, _ctx: *mut c_void) -> u32 
     .unwrap_or(1)
 }
 
-/// Destroys the FidelityFX swap-chain and contexts (the game's swap-chain is gone afterwards).
-pub fn teardown(dev: usize, why: &str) {
-    let _ = catch_unwind(|| {
-        let Some(c) = CHAIN.lock().ok().and_then(|mut g| g.take()) else { return };
-        CHAIN_HANDLE.store(0, SeqCst);
-        log(&format!("FSR: destroying the FidelityFX swap-chain ({why})"));
-        let Some(f) = ffx() else { return };
-        // stop generation first: waits for queued presents and ends the presenter thread
-        let t = std::time::Instant::now();
-        let off = configure(f, &c, false, FfxRes::default());
-        let ms = t.elapsed().as_millis();
-        if off != 0 || ms >= 500 {
-            log(&format!("FSR: frame generation off -> {off} after {ms} ms"));
+/// A FidelityFX swap-chain on its way out: a thread of its own switches frame generation off.
+struct Stopping {
+    dev: usize,
+    chain: Arc<Chain>,
+    since: std::time::Instant,
+    off: mpsc::Receiver<u32>,
+    logged: bool,
+}
+static STOPPING: Mutex<Option<Stopping>> = Mutex::new(None);
+
+/// How long the game's thread waits for it. Windows may show FidelityFX's last image only once the
+/// game is done with a message to its window, and the game re-creates its swap-chain from inside such
+/// messages (window dragged to a screen with another scaling): waiting for the end froze the game.
+pub const PATIENCE: Duration = Duration::from_millis(300);
+/// The same where the game cannot come back later (it destroys its device or window surface).
+pub const PATIENCE_END: Duration = Duration::from_secs(10);
+
+/// A swap-chain is still on its way out.
+pub fn stopping() -> bool {
+    STOPPING.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Destroys the FidelityFX swap-chain and contexts, if there are any. The real swap-chain below stays
+/// alive (RETIRED, see above). False: its last images are not out yet after `patience`; the handle is
+/// gone for the game, and a later call has to finish the work before anything new gets the window.
+pub fn teardown(dev: usize, why: &str, patience: Duration) -> bool {
+    catch_unwind(|| {
+        begin_teardown(dev, why);
+        finish_teardown(patience)
+    })
+    .unwrap_or(true)
+}
+
+type StopJob = (Arc<Chain>, mpsc::Sender<u32>);
+/// The thread that switches frame generation off: FidelityFX waits there, without a limit, for the
+/// presents still queued. Started with the first swap-chain: a new thread cannot run while Windows
+/// loads a DLL (up to 2 s for MFG-Unlocker), which would use up `PATIENCE`.
+fn stopper() -> Option<&'static Mutex<mpsc::Sender<StopJob>>> {
+    static T: OnceLock<Option<Mutex<mpsc::Sender<StopJob>>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let (tx, jobs) = mpsc::channel::<StopJob>();
+        let work = move || {
+            for (chain, done) in jobs {
+                let rc = catch_unwind(AssertUnwindSafe(|| ffx().map(|f| configure(f, &chain, false, FfxRes::default())))).ok().flatten();
+                let _ = done.send(rc.unwrap_or(1));
+            }
+        };
+        std::thread::Builder::new().name("ens-fg FSR stop".into()).spawn(work).ok().map(|_| Mutex::new(tx))
+    })
+    .as_ref()
+}
+
+fn begin_teardown(dev: usize, why: &str) {
+    let Some(c) = CHAIN.lock().ok().and_then(|mut g| g.take()) else { return };
+    CHAIN_HANDLE.store(0, SeqCst);
+    log(&format!("FSR: destroying the FidelityFX swap-chain ({why})"));
+    let chain = Arc::new(c);
+    let (done, off) = mpsc::channel();
+    let since = std::time::Instant::now();
+    // stop generation first. Without the thread `off` reports the lost sender: the contexts are then
+    // destroyed without it
+    if !stopper().is_some_and(|t| t.lock().is_ok_and(|t| t.send((chain.clone(), done)).is_ok())) {
+        log("FSR: no thread to switch frame generation off");
+    }
+    if let Ok(mut g) = STOPPING.lock() {
+        *g = Some(Stopping { dev, chain, since, off, logged: false });
+    }
+}
+
+fn finish_teardown(patience: Duration) -> bool {
+    let Ok(mut g) = STOPPING.lock() else { return true };
+    let Some(s) = g.as_mut() else { return true };
+    let off = match s.off.recv_timeout(patience) {
+        Ok(rc) => rc,
+        Err(mpsc::RecvTimeoutError::Disconnected) => 1,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if !std::mem::replace(&mut s.logged, true) {
+                log(&format!("FSR: the last images are not on the screen after {} ms: the game goes on without waiting for them", s.since.elapsed().as_millis()));
+            }
+            return false;
         }
-        gpu::wait_idle();
-        FG_CTX.store(0, SeqCst);
-        let mut fc = c.fg_ctx;
-        let mut sc = c.sc_ctx;
-        // SAFETY: our contexts, destroyed once, frame generation first (FidelityFX order).
-        let (a, b) = in_sl(|| unsafe { ((f.destroy)(&mut fc, 0), (f.destroy)(&mut sc, 0)) });
-        vk!(c.f.destroy, fn(usize, u64, usize, usize), dev, c.handle, 0, 0);
-        log(&format!("FSR: contexts destroyed ({a}/{b}), swap-chain destroyed ({} ms in all)", t.elapsed().as_millis()));
-        SHOWN.store(0, Relaxed);
-    });
+    };
+    let Some(Stopping { dev, chain: c, since, .. }) = g.take() else { return true };
+    drop(g);
+    let ms = since.elapsed().as_millis();
+    if off != 0 || ms >= 500 {
+        log(&format!("FSR: frame generation off -> {off} after {ms} ms"));
+    }
+    let Some(f) = ffx() else { return true };
+    let lost = gpu::wait_idle() == Some(gpu::DEVICE_LOST);
+    FG_CTX.store(0, SeqCst);
+    if lost {
+        // FidelityFX asks a lost device for ever whether its last frame is done
+        log("FSR: the FidelityFX contexts are left alone: the graphics device is lost");
+        return true;
+    }
+    let mut fc = c.fg_ctx;
+    let mut sc = c.sc_ctx;
+    KEEP_REAL.store(true, SeqCst);
+    // SAFETY: our contexts, destroyed once, frame generation first (FidelityFX order).
+    let (a, b) = in_sl(|| unsafe { ((f.destroy)(&mut fc, 0), (f.destroy)(&mut sc, 0)) });
+    vk!(c.f.destroy, fn(usize, u64, usize, usize), dev, c.handle, 0, 0);
+    KEEP_REAL.store(false, SeqCst);
+    log(&format!("FSR: contexts destroyed ({a}/{b}), swap-chain destroyed ({} ms in all)", since.elapsed().as_millis()));
+    SHOWN.store(0, Relaxed);
+    true
 }
 
 // ------------------------------------------------------------------ replacement functions

@@ -92,6 +92,7 @@ struct Swap {
     VkFormat format{};
     UINT interval{1};
     bool retired{};
+    bool dropped{};  // destroyed by the game while the present thread was still busy: freed later
     uint32_t next{};
     std::vector<Slot> slots;
     VkCommandPool pool{};
@@ -185,7 +186,9 @@ bool d3d_present(Presenter& p, Swap& sw, Slot& t, uint64_t vkValue, uint64_t don
 // the game's thread that is time in which it prepares nothing, and the GPU runs dry afterwards
 // (measured: 56 instead of 75 rendered frames per second). So Present gets a thread of its own.
 // One frame at a time: the game waits for the previous one before it hands over the next.
-// The thread never takes State::mx; whoever changes or frees what it uses calls drain() first.
+// The thread never takes State::mx; whoever changes or frees what it uses calls drain_for() first.
+// Never without a limit: Present may wait for Windows to show the last image, and Windows for the
+// game to be done with a message to its window, from inside which it makes a new swap-chain.
 struct PresentThread {
     struct Job {
         Presenter* p;
@@ -228,15 +231,15 @@ struct PresentThread {
         busy = true;
         cv.notify_all();
     }
-    void drain() {
+    // false: it is still busy
+    bool drain_for(int ms) {
         std::unique_lock<std::mutex> l(mx);
-        cv.wait(l, [this] { return !busy; });
+        return cv.wait_for(l, std::chrono::milliseconds(ms), [this] { return !busy; });
     }
-    // drain(), and how the last Present went (None: there was none since the last call)
+    // How the last Present went (None: there was none since the last call, or it is not over)
     Result take_result() {
         std::unique_lock<std::mutex> l(mx);
-        cv.wait(l, [this] { return !busy; });
-        return std::exchange(last, None);
+        return busy ? None : std::exchange(last, None);
     }
     [[noreturn]] void loop() {
         std::unique_lock<std::mutex> l(mx);
@@ -292,9 +295,14 @@ void vulkan_lost() {
 // A graphics card that hangs is reset by Windows within a few seconds: the device is lost then and
 // the wait ends. Only if not even that happens is nothing freed any more: the card may still use it.
 void wait_presenter_idle() {
-    present_thread().drain();
     Presenter* p = S().presenter.get();
-    if (!p || S().hangs) return;
+    if (S().hangs) return;
+    if (!present_thread().drain_for(15000)) {
+        S().hangs = S().fgFailed = true;
+        logf("Present does not come back (waited 15 s): XeSS FG is off for this session, its memory is not freed");
+        return;
+    }
+    if (!p) return;
     auto* q = static_cast<ID3D12CommandQueue*>(ensx_d3d12_queue(S().bridge));
     q->Signal(p->done.Get(), ++p->doneValue);
     if (wait_done(*p, p->doneValue, 15000)) return;
@@ -743,6 +751,25 @@ VKAPI_ATTR VkResult VKAPI_CALL h_createSwapchain(VkDevice dev, const VkSwapchain
         if (!can) hwnd = nullptr;
         holding = s.presenter != nullptr;
     }
+    if (holding) {
+        // The last image is not out yet: the game destroys its old swap-chain after a refusal and asks
+        // again at its next frame.
+        std::lock_guard<std::mutex> l(s.mx);
+        if (!s.hangs && !present_thread().drain_for(300)) {
+            static int n = 0;
+            if (n++ % 100 == 0) logf("no new swap-chain yet, the last image is not on the screen: the game has to ask again");
+            *out = VK_NULL_HANDLE;
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        bool idle = false;
+        for (auto it = s.swaps.begin(); it != s.swaps.end();) {
+            if (!it->second->dropped) { ++it; continue; }
+            if (!idle) wait_presenter_idle();
+            idle = true;
+            free_swap(*it->second);
+            it = s.swaps.erase(it);
+        }
+    }
     const HWND window = hwnd;
     // The three calls into ens-fg run without the lock: it waits for the GPU and destroys swap-chains.
     const int wanted = hwnd && s.init.wanted ? s.init.wanted() : 1;
@@ -790,6 +817,10 @@ VKAPI_ATTR void VKAPI_CALL h_destroySwapchain(VkDevice dev, VkSwapchainKHR sc, c
         State& s = S();
         std::lock_guard<std::mutex> l(s.mx);
         if (Swap* sw = find(sc)) {
+            if (!s.hangs && !present_thread().drain_for(300)) {
+                sw->retired = sw->dropped = true;
+                return;
+            }
             wait_presenter_idle();
             free_swap(*sw);
             s.swaps.erase(key(sc));
@@ -1145,6 +1176,10 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
                 result = VK_ERROR_OUT_OF_DATE_KHR;
 
             // The previous frame is out, and what the present thread used is free from here on.
+            if (!s.hangs && !present_thread().drain_for(2000)) {
+                logf("the previous image is not out after 2 s: the game makes a new swap-chain");
+                result = VK_ERROR_OUT_OF_DATE_KHR;
+            }
             last_present_failed(result);
 
             auto family = s.queues.find(queue);

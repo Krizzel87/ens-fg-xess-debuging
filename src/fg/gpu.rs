@@ -50,6 +50,26 @@ pub(super) fn wait_idle() -> Option<i32> {
     Some(r)
 }
 
+/// Is the device lost? Never waits (vkGetFenceStatus on a fence of our own).
+pub(super) fn check_lost() -> bool {
+    static FENCE: Mutex<(usize, u64)> = Mutex::new((0, 0));
+    if let (false, Some(v), Ok(mut g)) = (lost(), Vk::get(), FENCE.lock()) {
+        if g.0 != v.dev {
+            let ci = [8u64, 0, 0]; // VkFenceCreateInfo
+            let mut f = 0u64;
+            let r = vk!(v.create_fence, fn(usize, *const u64, usize, *mut u64) -> i32, v.dev, ci.as_ptr(), 0, &mut f);
+            *g = if r == 0 { (v.dev, f) } else { (0, 0) };
+            if r == DEVICE_LOST {
+                LOST.store(true, SeqCst);
+            }
+        }
+        if g.0 != 0 && vk!(v.fence_status, fn(usize, u64) -> i32, v.dev, g.1) == DEVICE_LOST {
+            LOST.store(true, SeqCst);
+        }
+    }
+    lost()
+}
+
 pub(super) struct Vk {
     pub dev: usize,
     pub create_shader: usize,

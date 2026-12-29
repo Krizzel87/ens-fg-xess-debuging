@@ -8,12 +8,19 @@
 //   RESIZE=n / FLIP=n (environment): every n frames another window size / the other of SDR and HDR
 //   OLDFIRST=1: the old swap-chain is destroyed before the new one is made, as some game builds do
 //   WORKER=1: a second thread submits to a queue of its own all the time
+//   DRAG=1: Windows shows nothing while a swap-chain is made, as when the window is dragged to a screen
+//     with another scaling (the game makes it inside a window message); refused creates are repeated
+//   FAULT=1: when the graphics card stops with an error, says at which address, and who had it
 //   SHOTS=n: photos of the window while it runs (<out.bmp>.shots: frame number, then the pixels)
 #include <algorithm>
 #include <execution>
 #include <numeric>
 #include <thread>
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <atomic>
+#include <mutex>
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -49,6 +56,54 @@ static void die(const char* w, long c) {
     if (r_ < 0) die(#x, r_); \
   } while (0)
 static int W = 1280, H = 720;
+// DRAG: DXGI tells through a handle that an image was shown and the next one may come; the driver
+// waits for it in Vulkan as well. Each such handle is replaced by one that gets the signal later.
+static std::atomic<bool> creating;
+static std::atomic<int> handles, signals, held, ranOut;
+static HANDLE(STDMETHODCALLTYPE* o_waitable)(IDXGISwapChain2*);
+static HANDLE STDMETHODCALLTYPE h_waitable(IDXGISwapChain2* s) {
+  const HANDLE real = o_waitable(s), mine = CreateSemaphoreW(0, 0, 16, 0);
+  HANDLE kept = 0;
+  DuplicateHandle(GetCurrentProcess(), mine, GetCurrentProcess(), &kept, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  ++handles;
+  std::thread([real, kept] {
+    while (WaitForSingleObject(real, INFINITE) == WAIT_OBJECT_0) {
+      ++signals;
+      Sleep(2);
+      if (creating) {
+        ++held;
+        int i = 0;
+        while (creating && ++i < 1000) Sleep(10);
+        if (i == 1000) ++ranOut;
+      }
+      ReleaseSemaphore(kept, 1, 0);
+    }
+  }).detach();
+  return mine;
+}
+static void hook_dxgi(HWND w) {
+  DXGI_SWAP_CHAIN_DESC d{};
+  d.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  d.BufferDesc.Width = d.BufferDesc.Height = 64;
+  d.SampleDesc.Count = 1;
+  d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  d.BufferCount = 2;
+  d.OutputWindow = w;
+  d.Windowed = TRUE;
+  d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  IDXGISwapChain* s = nullptr;
+  ID3D11Device* dv = nullptr;
+  const HRESULT hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_WARP, 0, 0, 0, 0, D3D11_SDK_VERSION, &d, &s, &dv, 0, 0);
+  if (FAILED(hr)) die("D3D11CreateDeviceAndSwapChain", hr);
+  void** v = *(void***)s;
+  DWORD old;
+  VirtualProtect(v, 34 * 8, PAGE_READWRITE, &old);
+  *(void**)&o_waitable = v[33];
+  v[33] = (void*)h_waitable;
+  VirtualProtect(v, 34 * 8, old, &old);
+  s->Release();
+  dv->Release();
+}
 static VkPhysicalDevice pd;
 static VkDevice dev;
 struct Img {
@@ -184,7 +239,83 @@ static void barrier(VkCommandBuffer c, VkImage i, VkImageLayout a, VkImageLayout
   m.subresourceRange = {as, 0, 1, 0, 1};
   vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &m);
 }
+// FAULT: every range of GPU addresses the driver hands out or takes back in this process, and by whom
+struct Range {
+  ULONGLONG ms;
+  bool unbind;
+  uint64_t at, size, object;
+  VkObjectType type;
+  void* from[14];
+};
+static std::mutex rangesMx;
+static std::vector<Range> ranges;
+static ULONGLONG t0;
+static VKAPI_ATTR VkBool32 VKAPI_CALL on_range(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
+                                               const VkDebugUtilsMessengerCallbackDataEXT* d, void*) {
+  for (auto* n = (const VkBaseInStructure*)d->pNext; n; n = n->pNext) {
+    if (n->sType != VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) continue;
+    auto* b = (const VkDeviceAddressBindingCallbackDataEXT*)n;
+    Range r{GetTickCount64() - t0, b->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT, b->baseAddress, b->size, 0, VK_OBJECT_TYPE_UNKNOWN, {}};
+    if (d->objectCount) r.object = d->pObjects[0].objectHandle, r.type = d->pObjects[0].objectType;
+    CaptureStackBackTrace(1, 14, r.from, 0);
+    std::lock_guard<std::mutex> l(rangesMx);
+    ranges.push_back(r);
+  }
+  return VK_FALSE;
+}
+static void show(const Range& r) {
+  printf("  %6llu ms %s %llx + %llx, object type %d %llx, from", r.ms, r.unbind ? "gone " : "bound", (unsigned long long)r.at,
+         (unsigned long long)r.size, r.type, (unsigned long long)r.object);
+  for (void* p : r.from) {
+    HMODULE m = 0;
+    char n[MAX_PATH] = "";
+    if (!p || !GetModuleHandleExA(6, (LPCSTR)p, &m)) continue;
+    GetModuleFileNameA(m, n, MAX_PATH);
+    const char* s = strrchr(n, '\\');
+    if (!strstr(n, "nvoglv64")) printf(" %s+%llx", s ? s + 1 : n, (unsigned long long)((char*)p - (char*)m));
+  }
+  printf("\n");
+}
+static void watch_faults(PFN_vkGetDeviceProcAddr gdpa) {
+  auto fence = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+  auto status = (PFN_vkGetFenceStatus)gdpa(dev, "vkGetFenceStatus");
+  auto info = (PFN_vkGetDeviceFaultInfoEXT)gdpa(dev, "vkGetDeviceFaultInfoEXT");
+  VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence f;
+  if (!fence || !status || !info || fence(dev, &fc, 0, &f) < 0) die("no fault information", 0);
+  printf("watching for faults\n");
+  std::thread([=] {
+    while (status(dev, f) != VK_ERROR_DEVICE_LOST) Sleep(5);
+    printf("DEVICE LOST at %llu ms\n", GetTickCount64() - t0);
+    VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    VkResult r = info(dev, &n, 0);
+    std::vector<VkDeviceFaultAddressInfoEXT> a(n.addressInfoCount + 1);
+    std::vector<VkDeviceFaultVendorInfoEXT> v(n.vendorInfoCount + 1);
+    n.vendorBinarySize = 0;
+    VkDeviceFaultInfoEXT i{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    i.pAddressInfos = a.data();
+    i.pVendorInfos = v.data();
+    r = info(dev, &n, &i);
+    printf("fault information %d: \"%s\", %u addresses, %u of the driver\n", r, i.description, n.addressInfoCount, n.vendorInfoCount);
+    for (uint32_t k = 0; k < n.vendorInfoCount; ++k)
+      printf(" driver: \"%s\" code %llx data %llx\n", v[k].description, (unsigned long long)v[k].vendorFaultCode, (unsigned long long)v[k].vendorFaultData);
+    std::lock_guard<std::mutex> l(rangesMx);
+    printf("%zu ranges recorded\n", ranges.size());
+    for (uint32_t k = 0; k < n.addressInfoCount; ++k) {
+      const uint64_t p = a[k].addressPrecision ? a[k].addressPrecision : 1, lo = a[k].reportedAddress & ~(p - 1);
+      printf(" address %llx, precision %llx, type %d\n", (unsigned long long)a[k].reportedAddress, (unsigned long long)p, a[k].addressType);
+      const Range* below = 0;
+      for (auto& x : ranges) {
+        if (x.at < lo + p && x.at + x.size > lo) show(x);
+        if (x.at + x.size <= lo && (!below || x.at + x.size >= below->at + below->size)) below = &x;
+      }
+      if (below) printf(" nearest below:\n"), show(*below);
+    }
+    printf("end of fault information\n");
+  }).detach();
+}
 int main(int c, char** v) {
+  t0 = GetTickCount64();
   setvbuf(stdout, 0, _IONBF, 0);
   if (c < 6) die("arguments", c);
   std::string dir = v[1], out = v[2], tag = v[4];
@@ -204,10 +335,11 @@ int main(int c, char** v) {
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.apiVersion = VK_API_VERSION_1_3;
   // every other swap-chain smaller than the window and scaled up by the driver, like the game's in fullscreen
-  static const bool SCALING = getenv("SCALING");
-  const char* ie[] = {"VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace",
-                      "VK_KHR_get_surface_capabilities2", "VK_EXT_surface_maintenance1"};
-  VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app, 0, 0, SCALING ? 5u : 3u, ie};
+  static const bool SCALING = getenv("SCALING"), FAULT = getenv("FAULT");
+  std::vector<const char*> ie = {"VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace"};
+  if (SCALING) ie.insert(ie.end(), {"VK_KHR_get_surface_capabilities2", "VK_EXT_surface_maintenance1"});
+  if (FAULT) ie.push_back("VK_EXT_debug_utils");
+  VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app, 0, 0, (uint32_t)ie.size(), ie.data()};
   VkInstance inst;
   VK(((PFN_vkCreateInstance)gipa(0, "vkCreateInstance"))(&ic, 0, &inst));
 #define L(n)                                  \
@@ -239,11 +371,25 @@ int main(int c, char** v) {
   VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
   fm.swapchainMaintenance1 = 1;
   if (SCALING) f13.pNext = &fm;
-  const char* de[] = {"VK_KHR_swapchain", "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32",
-                      "VK_EXT_swapchain_maintenance1"};
-  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, worker ? 2u : 1u, qc, 0, 0, SCALING ? 4u : 3u, de};
+  std::vector<const char*> de = {"VK_KHR_swapchain", "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
+  if (SCALING) de.push_back("VK_EXT_swapchain_maintenance1");
+  VkPhysicalDeviceFaultFeaturesEXT ff{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, &f12, 1};
+  VkPhysicalDeviceAddressBindingReportFeaturesEXT fa{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT, &ff, 1};
+  if (FAULT) {
+    de.insert(de.end(), {"VK_EXT_device_fault", "VK_EXT_device_address_binding_report"});
+    VkDebugUtilsMessengerCreateInfoEXT mc{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    mc.messageSeverity = 0x1111;
+    mc.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
+    mc.pfnUserCallback = on_range;
+    VkDebugUtilsMessengerEXT me;
+    auto make = (PFN_vkCreateDebugUtilsMessengerEXT)gipa(inst, "vkCreateDebugUtilsMessengerEXT");
+    if (!make) die("vkCreateDebugUtilsMessengerEXT", 0);
+    VK(make(inst, &mc, 0, &me));
+  }
+  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, FAULT ? (void*)&fa : &f12, 0, worker ? 2u : 1u, qc, 0, 0, (uint32_t)de.size(), de.data()};
   VK(vkCreateDevice(pd, &dc, 0, &dev));
   auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
+  if (FAULT) watch_faults(gdpa);
 #define L2(n)                                                                                                       \
   if (!strstr(#n, "PhysicalDevice") && !strstr(#n, "Win32") && !strstr(#n, "Surface") && !strstr(#n, "Instance") && \
       strcmp(#n, "vkCreateDevice")) {                                                                               \
@@ -282,9 +428,16 @@ int main(int c, char** v) {
   VkSwapchainKHR sw{};
   VkImage bb[16];
   int rebuilt = 0;
-  const bool oldfirst = getenv("OLDFIRST");
+  const bool oldfirst = getenv("OLDFIRST"), drag = getenv("DRAG");
+  if (drag) {
+    HWND dummy = CreateWindowExW(0, L"frametest", L"", WS_POPUP, 0, 0, 64, 64, 0, 0, wc.hInstance, 0);  // never shown
+    hook_dxgi(dummy);
+    DestroyWindow(dummy);
+  }
+  int refused = 0;
   auto rebuild = [&](int w, int h) {
-    vkDeviceWaitIdle(dev);
+    if (drag) vkQueueWaitIdle(q);  // like the game
+    else vkDeviceWaitIdle(dev);
     for (Img* g : {&hud, &ui, &al, &dep, &mv})
       if (g->i) {
         vkDestroyImageView(dev, g->v, 0);
@@ -312,13 +465,26 @@ int main(int c, char** v) {
     ci.imageUsage = 0x1e;
     ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    ci.presentMode = drag ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     ci.oldSwapchain = sw;
     VkSwapchainPresentScalingCreateInfoEXT ps{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT};
     ps.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
     if (scaled) ci.pNext = &ps;
     VkSwapchainKHR nw{};
-    const VkResult made = vkCreateSwapchainKHR(dev, &ci, 0, &nw);
+    creating = true;
+    VkResult made = vkCreateSwapchainKHR(dev, &ci, 0, &nw);
+    creating = false;
+    for (int i = 0; drag && made == VK_ERROR_INITIALIZATION_FAILED && i < 100; ++i) {
+      ++refused;
+      if (sw) vkDestroySwapchainKHR(dev, sw, 0);
+      ci.oldSwapchain = sw = 0;
+      Sleep(16);
+      MSG ms;
+      while (PeekMessageW(&ms, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&ms);
+      creating = true;
+      made = vkCreateSwapchainKHR(dev, &ci, 0, &nw);
+      creating = false;
+    }
     if (made == VK_ERROR_DEVICE_LOST && getenv("ENS_LOST")) {  // the end the game would make
       if (sw) vkDestroySwapchainKHR(dev, sw, 0);
       vkDestroySurfaceKHR(inst, su, 0);
@@ -539,6 +705,7 @@ int main(int c, char** v) {
   fwrite(px, 4, W * H, fo);
   fclose(fo);
   printf("saved, rebuilt %d times\n", rebuilt);
+  if (drag) printf("drag: %d handles, %d signals, %d held back, %d for too long, %d creates refused\n", handles.load(), signals.load(), held.load(), ranOut.load(), refused);
   vkDeviceWaitIdle(dev);
   vkDestroySwapchainKHR(dev, sw, 0);
   vkDestroySurfaceKHR(inst, su, 0);

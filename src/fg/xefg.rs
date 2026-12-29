@@ -464,7 +464,7 @@ unsafe extern "C" fn swapchain(w: u32, h: u32, format: u32, colour_space: u32, i
 /// The bridge asks for each new swap-chain: through XeSS FG?
 /// 0 = no, else with this many generated images per frame (at most what the GPU can do).
 unsafe extern "C" fn wanted() -> i32 {
-    catch_unwind(|| if wanted_output() == Output::XeFG && !gpu::lost() { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }).unwrap_or(0)
+    catch_unwind(|| if wanted_output() == Output::XeFG && !gpu::lost() && (!fsr::stopping() || fsr::teardown(0, "", fsr::PATIENCE)) { crate::xess_unlock::limit(dlss_mult()).max(2) as i32 - 1 } else { 0 }).unwrap_or(0)
 }
 
 /// XeSS FG takes over: DLSS-G and FidelityFX end. The last Vulkan swap-chain stays alive below the
@@ -478,7 +478,14 @@ fn release_window(dev: usize, old: u64, alloc: *const c_void) {
     with_frame(|fr, _| off_for_new_swapchain(fr));
     // FidelityFX's threads submit and present until it is torn down: before the wait below
     let old_ffx = fsr::owns(old);
-    fsr::teardown_keep_window(dev, "switch to XeSS FG");
+    if !fsr::teardown(dev, "switch to XeSS FG", fsr::PATIENCE) {
+        // `wanted` answers no as long as it lasts: w_create_swapchain then sends the game away
+        if old_ffx {
+            dead_add(old);
+            live_remove(old);
+        }
+        return;
+    }
     gpu::wait_idle();
     release_dlssg("switch to XeSS FG");
     if old != 0 && !is_dead(old) {

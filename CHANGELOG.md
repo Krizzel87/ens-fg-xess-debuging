@@ -17,6 +17,7 @@ version plus every version committed since the previous release tag
 ### Fixed
 - DLSS FG: lists in the settings left traces when scrolling.
 - FSR FG: the game could crash when the window size changed.
+- FSR FG: the game could freeze when its window was dragged to another screen.
 - SDR: after a change of the window size, frame generation could be given a wrong picture as the one
   without the UI.
 - When the graphics driver stops with an error while the window or the frame generation changes, the

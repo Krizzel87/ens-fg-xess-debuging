@@ -36,6 +36,13 @@ $cases = @(
     # the driver scales every other swap-chain up to the window, as in the game's fullscreen
     @{ Name = "scaling"; Lane = 1; Frames = 1500; Ini = "fg_backend=2", "fg_test_cycle=310"; Env = @{ SCALING = "1"; RESIZE = "70" }
         Want = , "FSR: generating \(frame 32"; Out = "rebuilt \d\d times" }
+    # the window is dragged to a screen with another scaling: nothing is shown while a swap-chain is made
+    @{ Name = "drag"; Lane = 1; Frames = 900; Ini = , "fg_backend=2"; Env = @{ DRAG = "1"; RESIZE = "90" }
+        Want = , "FSR: generating \(frame 32"; Out = "[1-9]\d* held back, 0 for too long, [1-9]\d* creates refused" }
+    @{ Name = "dragdlss"; Lane = 3; Frames = 900; Ini = "fg_backend=1", "fg_mode=4"; Env = @{ DRAG = "1"; RESIZE = "90" }
+        Want = , "FG: state rc=0 .*presented/frame=4"; Out = "held back, 0 for too long" }
+    @{ Name = "dragxess"; Lane = 2; Frames = 900; Ini = "fg_backend=3", "fg_mode=2"; Env = @{ DRAG = "1"; RESIZE = "90" }
+        Want = , "XeSS FG output"; Out = "held back, 0 for too long" }
     # the graphics card gives up while FSR FG's swap-chain is replaced by the next one of FSR FG;
     # and while XeSS FG takes the window over
     @{ Name = "lost"; Lane = 1; Uncounted = $true; Frames = 600; Ini = , "fg_backend=2"; Env = @{ ENS_LOST = "2"; RESIZE = "200" }
@@ -94,7 +101,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING", "ENS_LOST", "SCALING", "DRAG") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()

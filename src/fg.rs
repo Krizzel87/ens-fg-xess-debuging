@@ -503,8 +503,10 @@ unsafe extern "system" fn w_destroy_device(dev: usize, alloc: *const c_void) {
     let _ = catch_unwind(crate::guard_clean_exit);
     let _ = catch_unwind(|| flush_deferred("the game destroys its device"));
     // a FidelityFX swap-chain still alive (the game did not destroy it): it goes first
-    if fsr::active() {
-        fsr::teardown(dev, "the game destroys its device");
+    if !fsr::teardown(dev, "the game destroys its device", fsr::PATIENCE_END) {
+        // its thread still uses the device: destroying it now would crash
+        log("FSR: its last images never got to the screen: the device is not destroyed");
+        return;
     }
     let _ = catch_unwind(|| fsr::flush_retired("the game destroys its device"));
     let _ = catch_unwind(|| shutdown_streamline(dev));

@@ -353,10 +353,25 @@ static R_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static R_SUBMIT2: AtomicUsize = AtomicUsize::new(0);
 static R_IMAGES: AtomicUsize = AtomicUsize::new(0);
 static R_QUEUE: AtomicUsize = AtomicUsize::new(0);
+/// Presents from Streamline (the game's thread or DLSS-G's own) that have not returned yet.
+static PRESENTING: AtomicU32 = AtomicU32::new(0);
+/// Waits until none is under way, at most `patience`.
+pub(super) fn presents_done(patience: std::time::Duration) -> bool {
+    let t = std::time::Instant::now();
+    while PRESENTING.load(SeqCst) != 0 {
+        if t.elapsed() >= patience {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
 unsafe extern "system" fn r_present(queue: usize, info: *const c_void) -> i32 {
     uikeep::real_present(queue, info);
+    PRESENTING.fetch_add(1, SeqCst);
     // SAFETY: the real function (stored before the wrapper is handed out), the caller's arguments.
     let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(R_PRESENT.load(SeqCst))(queue, info) };
+    PRESENTING.fetch_sub(1, SeqCst);
     #[cfg(feature = "testhooks")]
     test_metering(info);
     uikeep::real_presented(info);
