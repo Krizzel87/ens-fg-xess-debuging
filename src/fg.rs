@@ -3003,6 +3003,33 @@ mod tests {
     }
 
     #[test]
+    fn xess_and_dlss_matrices_agree() {
+        // the same point, seen by two cameras: XeSS FG gets each camera's own matrices, DLSS FG the
+        // matrix from one to the other; both must put the point at the same place
+        let half = 0.15f32;
+        let cur = Cam { pos: [7000 << 32, 300 << 32, -(5 << 32)], q: [0.0, half.sin(), 0.0, half.cos()], fov: 1.0, aspect: 16.0 / 9.0, near: 0.05, far: 10000.0 };
+        let mut prev = cur;
+        prev.pos[0] -= 1 << 31;
+        prev.pos[2] += 1 << 30;
+        prev.q = [0.05, 0.1, 0.0, 0.99];
+        let anchor = [cur.pos[0] - (2 << 32), cur.pos[1], cur.pos[2] + (1 << 32)];
+        let through = |p: &[f64; 4], m: &[f32; 16]| -> [f64; 4] { std::array::from_fn(|j| (0..4).map(|k| p[k] * m[k * 4 + j] as f64).sum()) };
+        // relative to the anchor, in metres: in front of both
+        let point = [5.0, 0.5, 11.0, 1.0];
+        let clip = |c: &Cam| {
+            let (view, proj) = xefg_matrices(c, &anchor);
+            through(&through(&point, &view), &proj)
+        };
+        let (now, before) = (clip(&cur), clip(&prev));
+        let dlss = through(&now, &build_constants(&cur, &prev, [0.0; 2], [1.0; 2], false).unwrap().clip_to_prev_clip);
+        assert!(now[3] > 1.0 && before[3] > 1.0);
+        for i in 0..3 {
+            assert!((before[i] / before[3] - dlss[i] / dlss[3]).abs() < 1e-4, "{before:?} {dlss:?}");
+        }
+        assert!((now[0] / now[3] - before[0] / before[3]).abs() > 1e-2);
+    }
+
+    #[test]
     fn retain_flag() {
         assert_eq!(option_flags(false, true), 8);
         assert_eq!(option_flags(true, true), 24);

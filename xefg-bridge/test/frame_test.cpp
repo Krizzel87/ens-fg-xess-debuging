@@ -1,0 +1,503 @@
+// The whole mod without the game: a small Vulkan program with a still scene, a scrolling UI panel, depth and
+// motion vectors, in a window beyond the screen's edge. It loads the test build of vulkan-1.dll (cargo feature
+// "testhooks") from a game-like folder and feeds it like the game does, so DLSS FG, FSR FG and XeSS FG all
+// really generate frames. tools/offscreen-test.ps1 builds the folders, runs it and reads the logs. Not shipped.
+//
+//   frame_test <folder> <out.bmp> <sdr|hdr> <none|hud|rgba> <frames>
+//     none: no image without UI; hud: with one (SDR); rgba: with one and a UI image (HDR)
+//   RESIZE=n / FLIP=n (environment): every n frames another window size / the other of SDR and HDR
+//   OLDFIRST=1: the old swap-chain is destroyed before the new one is made, as some game builds do
+//   SHOTS=n: photos of the window while it runs (<out.bmp>.shots: frame number, then the pixels)
+#include <algorithm>
+#include <execution>
+#include <numeric>
+#include <thread>
+#include <windows.h>
+#define VK_USE_PLATFORM_WIN32_KHR
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <cstdio>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <cstring>
+#include <cstdlib>
+#define FNS(X)                                                                                                        \
+  X(vkEnumeratePhysicalDevices)                                                                                       \
+  X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
+      X(vkCreateDevice) X(vkGetDeviceQueue) X(vkCreateWin32SurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR)        \
+          X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkBindImageMemory)                   \
+              X(vkCreateImageView) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory)           \
+                  X(vkMapMemory) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer)           \
+                      X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdClearColorImage)                           \
+                          X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkQueueSubmit)                   \
+                              X(vkDeviceWaitIdle) X(vkQueueWaitIdle) X(vkCreateSemaphore) X(vkCreateSwapchainKHR)     \
+                                  X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)            \
+                                      X(vkDestroyDevice) X(vkDestroyImage) X(vkDestroyImageView) X(vkFreeMemory)      \
+                                          X(vkDestroySwapchainKHR) X(vkDestroySurfaceKHR) X(vkDestroyInstance)
+#define D(n) static PFN_##n n;
+FNS(D)
+static void die(const char* w, long c) {
+  printf("FAILED %s %ld\n", w, c);
+  fflush(stdout);
+  ExitProcess(1);
+}
+#define VK(x)                \
+  do {                       \
+    VkResult r_ = x;         \
+    if (r_ < 0) die(#x, r_); \
+  } while (0)
+static int W = 1280, H = 720;
+static VkPhysicalDevice pd;
+static VkDevice dev;
+struct Img {
+  VkImage i;
+  VkImageView v;
+  VkDeviceMemory m;
+  VkFormat f;
+  VkImageUsageFlags u;
+};
+static uint32_t memtype(uint32_t bits, VkMemoryPropertyFlags p) {
+  VkPhysicalDeviceMemoryProperties m;
+  vkGetPhysicalDeviceMemoryProperties(pd, &m);
+  for (uint32_t t = 0; t < m.memoryTypeCount; ++t)
+    if ((bits >> t & 1) && (m.memoryTypes[t].propertyFlags & p) == p) return t;
+  die("memtype", 0);
+  return 0;
+}
+static Img image(VkFormat f, VkImageUsageFlags u, bool depth = false, bool alphaView = false) {
+  Img r{};
+  r.f = f;
+  r.u = u;
+  VkImageCreateInfo c{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  c.imageType = VK_IMAGE_TYPE_2D;
+  c.format = f;
+  c.extent = {(uint32_t)W, (uint32_t)H, 1};
+  c.mipLevels = c.arrayLayers = 1;
+  c.samples = VK_SAMPLE_COUNT_1_BIT;
+  c.usage = u;
+  VK(vkCreateImage(dev, &c, 0, &r.i));
+  VkMemoryRequirements q;
+  vkGetImageMemoryRequirements(dev, r.i, &q);
+  VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, q.size,
+                         memtype(q.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+  VK(vkAllocateMemory(dev, &a, 0, &r.m));
+  VK(vkBindImageMemory(dev, r.i, r.m, 0));
+  VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  v.image = r.i;
+  v.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  v.format = f;
+  if (alphaView) v.components.r = VK_COMPONENT_SWIZZLE_A;
+  v.subresourceRange = {(VkImageAspectFlags)(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0,
+                        1};
+  VK(vkCreateImageView(dev, &v, 0, &r.v));
+  return r;
+}
+static float pq(float nits) {
+  float y = powf(fmaxf(nits, 0) / 10000, 0.1593017578f);
+  return powf((0.8359375f + 18.8515625f * y) / (1 + 18.6875f * y), 78.84375f);
+}
+static uint32_t hsh(uint32_t x) {
+  x ^= x >> 16;
+  x *= 0x45d9f3b;
+  x ^= x >> 16;
+  x *= 0x45d9f3b;
+  return x ^ x >> 16;
+}
+static float s2l[256];
+static bool hdr;
+// premultiplied UI, 8 bit, sRGB values
+static const bool MARKER = getenv("MARKER");
+static void ui_pixel(int x, int y, float scroll, uint8_t o[4]) {
+  o[0] = o[1] = o[2] = o[3] = 0;
+  if (MARKER) {
+    int mx = 1010 + (int)scroll % 150;
+    if (y >= 300 && y < 324 && x >= mx && x < mx + 100) {
+      bool on = hsh((x - mx) / 4 + 91 * ((y - 300) / 4)) & 1;
+      o[0] = o[1] = on ? 240 : 10;
+      o[2] = 60;
+      o[3] = 255;
+      return;
+    }
+  }
+  if (x < 300 || x >= 980 || y < 100 || y >= 620) return;
+  o[0] = 20;
+  o[1] = 24;
+  o[2] = 34;
+  o[3] = 200;
+  if (y < 140) {
+    if (((x / 3 + y / 3) & 7) < 3 && x > 320 && x < 700) {
+      o[0] = o[1] = 230;
+      o[2] = 180;
+      o[3] = 255;
+    }
+    return;
+  }
+  if (y >= 600) return;
+  float yy = (float)y + scroll;
+  int row = (int)floorf(yy / 40);
+  float ly = yy - row * 40;
+  if (ly < 4 || ly >= 36) return;
+  o[0] = 40;
+  o[1] = 46;
+  o[2] = 60;
+  o[3] = 220;
+  if (ly >= 11 && ly < 29 && x >= 330 && x < 750) {
+    int g = (x - 330) / 14, gx = (x - 330) % 14, gy = (int)((ly - 11) / 3);
+    if (gx < 11 && g < 12 + (int)(hsh(row) % 18) && (hsh(row * 977 + g * 31 + gy * 7 + gx / 3) & 1)) {
+      o[0] = 235;
+      o[1] = 235;
+      o[2] = 225;
+      o[3] = 255;
+    }
+  }
+  if (ly >= 9 && ly < 31 && x >= 800 && x < 800 + (int)(hsh(row + 5) % 140)) {
+    o[0] = 230;
+    o[1] = 150;
+    o[2] = 40;
+    o[3] = 255;
+  }
+}
+static std::vector<float> scene;
+static uint32_t enc(const float c[3]) {  // to back-buffer texel
+  if (hdr) {
+    uint32_t r = (uint32_t)(pq(c[0]) * 1023 + .5f), g = (uint32_t)(pq(c[1]) * 1023 + .5f),
+             b = (uint32_t)(pq(c[2]) * 1023 + .5f);
+    return r | g << 10 | b << 20 | 3u << 30;
+  }
+  auto e = [](float v) {
+    v = v / 200;
+    v = v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f;
+    return (uint32_t)(fminf(fmaxf(v, 0), 1) * 255 + .5f);
+  };
+  return e(c[2]) | e(c[1]) << 8 | e(c[0]) << 16 | 255u << 24;
+}
+static void barrier(VkCommandBuffer c, VkImage i, VkImageLayout a, VkImageLayout b,
+                    VkImageAspectFlags as = VK_IMAGE_ASPECT_COLOR_BIT) {
+  VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  m.srcAccessMask = m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  m.oldLayout = a;
+  m.newLayout = b;
+  m.srcQueueFamilyIndex = m.dstQueueFamilyIndex = ~0u;
+  m.image = i;
+  m.subresourceRange = {as, 0, 1, 0, 1};
+  vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &m);
+}
+int main(int c, char** v) {
+  setvbuf(stdout, 0, _IONBF, 0);
+  if (c < 6) die("arguments", c);
+  std::string dir = v[1], out = v[2], tag = v[4];
+  hdr = !strcmp(v[3], "hdr");
+  const int N = atoi(v[5]);
+  const float STEP = getenv("STEP") ? (float)atof(getenv("STEP")) : 10;
+  const int PAN = getenv("PAN") ? atoi(getenv("PAN")) : 0;
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  HMODULE m = LoadLibraryExA((dir + "\\vulkan-1.dll").c_str(), 0, LOAD_WITH_ALTERED_SEARCH_PATH);
+  if (!m) die("mod", GetLastError());
+  auto T_in = (void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))GetProcAddress(
+      m, "ens_test_inputs");
+  auto T_hud = (void (*)(void*, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
+                         uint32_t))GetProcAddress(m, "ens_test_hud");
+  if (!T_in || !T_hud) printf("no test functions: output only\n");
+  auto gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(m, "vkGetInstanceProcAddr");
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.apiVersion = VK_API_VERSION_1_3;
+  const char* ie[] = {"VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace"};
+  VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app, 0, 0, 3, ie};
+  VkInstance inst;
+  VK(((PFN_vkCreateInstance)gipa(0, "vkCreateInstance"))(&ic, 0, &inst));
+#define L(n)                                  \
+  n = (PFN_##n)gipa(inst, #n);                \
+  if (!n) n = (PFN_##n)GetProcAddress(m, #n); \
+  if (!n) die(#n, 1);
+  FNS(L)
+  uint32_t n = 8;
+  VkPhysicalDevice pds[8];
+  vkEnumeratePhysicalDevices(inst, &n, pds);
+  for (uint32_t i = 0; i < n; ++i) {
+    VkPhysicalDeviceProperties q;
+    vkGetPhysicalDeviceProperties(pds[i], &q);
+    if (q.vendorID == 0x10de) pd = pds[i];
+  }
+  float pr[] = {1};
+  VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, 0, 1, pr};
+  VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  f13.synchronization2 = 1;
+  VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+  f12.timelineSemaphore = 1;
+  f12.bufferDeviceAddress = 1;
+  f12.descriptorIndexing = 1;
+  const char* de[] = {"VK_KHR_swapchain", "VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
+  VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &qc, 0, 0, 3, de};
+  VK(vkCreateDevice(pd, &dc, 0, &dev));
+  auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
+#define L2(n)                                                                                                       \
+  if (!strstr(#n, "PhysicalDevice") && !strstr(#n, "Win32") && !strstr(#n, "Surface") && !strstr(#n, "Instance") && \
+      strcmp(#n, "vkCreateDevice")) {                                                                               \
+    auto x = (PFN_##n)gdpa(dev, #n);                                                                                \
+    if (x) n = x;                                                                                                   \
+    else printf("no %s\n", #n);                                                                                     \
+  }
+  FNS(L2)
+  VkQueue q;
+  vkGetDeviceQueue(dev, 0, 0, &q);
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = DefWindowProcW;
+  wc.hInstance = GetModuleHandleW(0);
+  wc.lpszClassName = L"frametest";
+  RegisterClassW(&wc);
+  HWND hw = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"frametest", L"frametest", WS_POPUP | WS_VISIBLE,
+                            GetSystemMetrics(SM_XVIRTUALSCREEN) - 6000, 60, W, H, 0, 0, wc.hInstance, 0);
+  {  // this process only: the window counts as focused without taking the focus
+    uint8_t code[13] = {0x49, 0xba, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 0x89, 0xd0};
+    memcpy(code + 2, &hw, 8);
+    uint8_t* fn = (uint8_t*)GetProcAddress(GetModuleHandleA("user32.dll"), "GetForegroundWindow");
+    DWORD old;
+    VirtualProtect(fn, 16, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(fn, code, 13);
+    fn[13] = 0xc3;
+    VirtualProtect(fn, 16, old, &old);
+    printf("focus %d\n", GetForegroundWindow() == hw);
+  }
+  VkWin32SurfaceCreateInfoKHR sc{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, 0, 0, wc.hInstance, hw};
+  VkSurfaceKHR su;
+  VK(vkCreateWin32SurfaceKHR(inst, &sc, 0, &su));
+  VkBool32 sup;
+  vkGetPhysicalDeviceSurfaceSupportKHR(pd, 0, su, &sup);
+  VkFormat bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
+  Img hud{}, ui{}, al{}, dep{}, mv{};
+  VkSwapchainKHR sw{};
+  VkImage bb[16];
+  int rebuilt = 0;
+  const bool oldfirst = getenv("OLDFIRST");
+  auto rebuild = [&](int w, int h) {
+    vkDeviceWaitIdle(dev);
+    for (Img* g : {&hud, &ui, &al, &dep, &mv})
+      if (g->i) {
+        vkDestroyImageView(dev, g->v, 0);
+        vkDestroyImage(dev, g->i, 0);
+        vkFreeMemory(dev, g->m, 0);
+      }
+    if (w != W || h != H) SetWindowPos(hw, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    W = w;
+    H = h;
+    bf = hdr ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM;
+    hud = image(bf, 0xf), ui = image(VK_FORMAT_R8G8B8A8_UNORM, 0x1f), al = image(VK_FORMAT_R8_UNORM, 0xf),
+    dep = image(VK_FORMAT_D32_SFLOAT, 0x27, true), mv = image(VK_FORMAT_R16G16_SFLOAT, 0xf);
+    if (oldfirst && sw) {
+      vkDestroySwapchainKHR(dev, sw, 0);
+      sw = 0;
+    }
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.surface = su;
+    ci.minImageCount = 3;
+    ci.imageFormat = bf;
+    ci.imageColorSpace = hdr ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ci.imageExtent = {(uint32_t)W, (uint32_t)H};
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = 0x1e;
+    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    ci.oldSwapchain = sw;
+    VkSwapchainKHR nw{};
+    VK(vkCreateSwapchainKHR(dev, &ci, 0, &nw));
+    if (sw) vkDestroySwapchainKHR(dev, sw, 0);
+    sw = nw;
+    n = 16;
+    VK(vkGetSwapchainImagesKHR(dev, sw, &n, 0));
+    VK(vkGetSwapchainImagesKHR(dev, sw, &n, bb));
+    ++rebuilt;
+  };
+  rebuild(W, H);
+  rebuilt = 0;
+  VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, 2, 0};
+  VkCommandPool pool;
+  VK(vkCreateCommandPool(dev, &pc, 0, &pool));
+  VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, pool,
+                                 VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+  VkCommandBuffer cb;
+  VK(vkAllocateCommandBuffers(dev, &ca, &cb));
+  VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, (VkDeviceSize)W * H * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+  VkBuffer buf;
+  VK(vkCreateBuffer(dev, &bc, 0, &buf));
+  VkMemoryRequirements br;
+  vkGetBufferMemoryRequirements(dev, buf, &br);
+  VkMemoryAllocateInfo ba{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, br.size, memtype(br.memoryTypeBits, 6)};
+  VkDeviceMemory bm;
+  VK(vkAllocateMemory(dev, &ba, 0, &bm));
+  VK(vkBindBufferMemory(dev, buf, bm, 0));
+  uint32_t* map;
+  VK(vkMapMemory(dev, bm, 0, VK_WHOLE_SIZE, 0, (void**)&map));
+  VkSemaphore acq[4], don[8];
+  VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+  for (auto& s : acq) vkCreateSemaphore(dev, &si, 0, &s);
+  for (auto& s : don) vkCreateSemaphore(dev, &si, 0, &s);
+  for (int i = 0; i < 256; ++i) {
+    float x = i / 255.0f;
+    s2l[i] = 200 * (x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f));
+  }
+  std::vector<int> rows(H);  // for the parallel loop over the picture
+  std::iota(rows.begin(), rows.end(), 0);
+  const int W0 = W, H0 = H, SW = W + 1400;
+  scene.resize(SW * H * 3);
+  std::vector<uint32_t> henc(SW * H);
+  auto paint = [&] {
+    for (int y = 0; y < H0; ++y)
+      for (int x = 0; x < SW; ++x) {
+        float t =
+            0.5f + 0.25f * sinf(x * 0.05f) * cosf(y * 0.07f) + 0.25f * ((hsh(x / 6 * 7919 + y / 6) & 255) / 255.0f);
+        float* s = &scene[(y * SW + x) * 3];
+        float k = hdr ? 400.f : 150.f;
+        s[0] = k * t * 0.5f;
+        s[1] = k * t;
+        s[2] = k * t * 0.4f;
+        henc[y * SW + x] = enc(s);
+      }
+  };
+  paint();
+  const int RESIZE = getenv("RESIZE") ? atoi(getenv("RESIZE")) : 0, FLIP = getenv("FLIP") ? atoi(getenv("FLIP")) : 0;
+  VkResult last = VK_SUCCESS;
+  static volatile bool stop = false;
+  static volatile int cur = 0;
+  const int SHOTS = getenv("SHOTS") ? atoi(getenv("SHOTS")) : 0;
+  std::thread shooter([&, hw] {
+    if (!SHOTS) return;
+    while (cur < 60 && !stop) Sleep(5);
+    HDC w = GetDC(hw), md = CreateCompatibleDC(w);
+    BITMAPINFO b{};
+    b.bmiHeader = {sizeof(BITMAPINFOHEADER), W, H, 1, 32, BI_RGB};
+    void* px;
+    HBITMAP bmm = CreateDIBSection(w, &b, 0, &px, 0, 0);
+    SelectObject(md, bmm);
+    FILE* f = fopen((out + ".shots").c_str(), "wb");
+    int k = 0;
+    for (; k < SHOTS && !stop; ++k) {
+      if (!PrintWindow(hw, md, PW_CLIENTONLY | 2)) break;
+      GdiFlush();
+      int n = cur;
+      fwrite(&n, 4, 1, f);
+      fwrite(px, 4, W * H, f);
+      Sleep(17);
+    }
+    fclose(f);
+    printf("shots %d\n", k);
+  });
+  for (int fr = 0; fr < N; ++fr) {
+    cur = fr;
+    const bool flip = FLIP && fr % FLIP == FLIP - 1, size = RESIZE && fr % RESIZE == RESIZE - 1;
+    if (flip) {
+      hdr = !hdr;
+      paint();
+    }
+    if (flip || size || last == VK_ERROR_OUT_OF_DATE_KHR || last == VK_SUBOPTIMAL_KHR) {
+      static const int sz[][2] = {{1280, 720}, {1003, 611}, {1280, 680}, {854, 720}};
+      static int k = 0;
+      if (size) ++k;
+      rebuild(sz[k % 4][0], sz[k % 4][1]);
+      last = VK_SUCCESS;
+      if (rebuilt > 400) die("too many rebuilds", 0);
+    }
+    MSG ms;
+    while (PeekMessageW(&ms, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&ms);
+    float sc_ = (float)fr * STEP;
+    int px_ = (fr * PAN) % 1300;
+    uint8_t* a8 = (uint8_t*)(map + W * H * 3);
+    std::for_each(std::execution::par, rows.begin(), rows.begin() + H, [&](int y) {
+      for (int x = 0; x < W; ++x) {
+        int i = y * W + x, si_ = y * SW + x + px_;
+        uint8_t u[4];
+        ui_pixel(x, y, sc_, u);
+        map[W * H + i] = henc[si_];
+        uint32_t uv;
+        memcpy(&uv, u, 4);
+        map[W * H * 2 + i] = uv;
+        a8[i] = u[3];
+        if (!u[3]) {
+          map[i] = henc[si_];
+          continue;
+        }
+        if (hdr) {
+          float t = 1 - u[3] / 255.f, k[3];
+          for (int j = 0; j < 3; ++j) k[j] = scene[si_ * 3 + j] * t + s2l[u[j]];
+          map[i] = enc(k);
+        } else {
+          uint32_t h = henc[si_], r = 255u << 24;
+          int sh[] = {16, 8, 0};
+          for (int j = 0; j < 3; ++j) {
+            int val = (int)(u[j] + (h >> sh[j] & 255) * (255 - u[3]) / 255.f + .5f);
+            r |= (uint32_t)(val > 255 ? 255 : val) << sh[j];
+          }
+          map[i] = r;
+        }
+      }
+    });
+    uint32_t ix;
+    last = vkAcquireNextImageKHR(dev, sw, ~0ull, acq[fr % 4], 0, &ix);
+    if (last < 0) {
+      if (last != VK_ERROR_OUT_OF_DATE_KHR) die("acquire", last);
+      continue;
+    }
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vkBeginCommandBuffer(cb, &bi);
+    const auto U = VK_IMAGE_LAYOUT_UNDEFINED, G = VK_IMAGE_LAYOUT_GENERAL;
+    VkImage dst[] = {bb[ix], hud.i, ui.i, al.i};
+    for (int j = 0; j < 4; ++j) {
+      barrier(cb, dst[j], U, G);
+      VkBufferImageCopy r{};
+      r.bufferOffset = (VkDeviceSize)W * H * 4 * j;
+      r.imageSubresource = {1, 0, 0, 1};
+      r.imageExtent = {(uint32_t)W, (uint32_t)H, 1};
+      vkCmdCopyBufferToImage(cb, buf, dst[j], G, 1, &r);
+      barrier(cb, dst[j], G, j ? G : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
+    barrier(cb, mv.i, U, G);
+    barrier(cb, dep.i, U, G, VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkClearColorValue z{};
+    z.float32[0] = (float)PAN / W;
+    VkImageSubresourceRange ra{1, 0, 1, 0, 1}, rd{2, 0, 1, 0, 1};
+    vkCmdClearColorImage(cb, mv.i, G, &z, 1, &ra);
+    VkClearDepthStencilValue dv{0.01f, 0};
+    vkCmdClearDepthStencilImage(cb, dep.i, G, &dv, 1, &rd);
+    barrier(cb, mv.i, G, G);
+    barrier(cb, dep.i, G, G, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (T_hud && tag != "none")
+      T_hud(cb, (uint64_t)hud.i, (uint64_t)hud.v, bf, G, tag == "rgba" ? (uint64_t)ui.i : 0,
+            tag == "rgba" ? (uint64_t)ui.v : 0, W, H);
+    if (T_in) T_in((uint64_t)dep.i, (uint64_t)dep.v, dep.f, (uint64_t)mv.i, (uint64_t)mv.v, mv.f, W, H);
+    VK(vkEndCommandBuffer(cb));
+    VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo sb{VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 1, &acq[fr % 4], &st, 1, &cb, 1, &don[ix % 8]};
+    VK(vkQueueSubmit(q, 1, &sb, 0));
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, 0, 1, &don[ix % 8], 1, &sw, &ix};
+    VkResult pr_ = vkQueuePresentKHR(q, &pi);
+    vkQueueWaitIdle(q);
+    if (pr_ < 0) last = pr_;
+    if (pr_ < 0 && pr_ != VK_ERROR_OUT_OF_DATE_KHR) die("present", pr_);
+  }
+  stop = true;
+  shooter.join();
+  Sleep(400);
+  HDC w = GetDC(hw), md = CreateCompatibleDC(w);
+  BITMAPINFO b{};
+  b.bmiHeader = {sizeof(BITMAPINFOHEADER), W, H, 1, 32, BI_RGB};
+  void* px;
+  HBITMAP bmm = CreateDIBSection(w, &b, 0, &px, 0, 0);
+  SelectObject(md, bmm);
+  if (!PrintWindow(hw, md, PW_CLIENTONLY | 2)) die("PrintWindow", 0);
+  GdiFlush();
+  BITMAPFILEHEADER fh{0x4d42, (DWORD)(54 + W * H * 4), 0, 0, 54};
+  b.bmiHeader.biSizeImage = W * H * 4;
+  FILE* fo = fopen(out.c_str(), "wb");
+  fwrite(&fh, 14, 1, fo);
+  fwrite(&b.bmiHeader, 40, 1, fo);
+  fwrite(px, 4, W * H, fo);
+  fclose(fo);
+  printf("saved, rebuilt %d times\n", rebuilt);
+  vkDeviceWaitIdle(dev);
+  vkDestroySwapchainKHR(dev, sw, 0);
+  vkDestroySurfaceKHR(inst, su, 0);
+  vkDestroyDevice(dev, 0);
+  printf("device gone\n");
+  ExitProcess(0);
+}

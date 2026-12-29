@@ -75,6 +75,10 @@ jobs:
           if (-not (Select-String -Path docs/nexus/changelog.txt -Pattern "^## $([regex]::Escape($ver))$" -Quiet)) { throw "docs/nexus/changelog.txt has no section '## $ver'" }
           Set-Content -Path release-notes.md -Value $body -Encoding utf8
 
+      - name: Unit tests
+        shell: pwsh
+        run: cargo test --release
+
       - name: Package (fetch + verify third-party, build, zip)
         shell: pwsh
         run: ./package.ps1

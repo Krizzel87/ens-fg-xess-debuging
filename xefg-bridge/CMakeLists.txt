@@ -31,11 +31,15 @@ if(MSVC)
   target_compile_options(ensxefg_bridge PRIVATE /W4 /permissive-)
 endif()
 
-# Runs the bridge in its own window, without the game (test/present_test.cpp). Not shipped.
-option(ENSXEFG_TEST "build present_test.exe" OFF)
+# Test programs, not shipped: present_test runs the bridge alone, frame_test the whole mod, both without the
+# game (tools/offscreen-test.ps1)
+option(ENSXEFG_TEST "build the test programs" OFF)
 if(ENSXEFG_TEST)
   add_executable(present_test test/present_test.cpp)
   target_compile_definitions(present_test PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(present_test PRIVATE Vulkan::Headers user32 gdi32 dxgi)
   target_include_directories(present_test PRIVATE include)
+  add_executable(frame_test test/frame_test.cpp)
+  target_compile_definitions(frame_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(frame_test PRIVATE Vulkan::Headers user32 gdi32)
 endif()
