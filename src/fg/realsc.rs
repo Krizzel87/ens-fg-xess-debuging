@@ -46,11 +46,11 @@ fn scaling_in_chain(first: u64) -> Option<[u32; 3]> {
         if !safe_read(next, &mut h) {
             break;
         }
-        let u = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap_or_default());
+        let u = |o: usize| u32_at(&h, o);
         if u(0) == ST_PRESENT_SCALING {
             return Some([u(0x10), u(0x14), u(0x18)]);
         }
-        next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+        next = u64_at(&h, 8) as usize;
     }
     None
 }
@@ -67,7 +67,7 @@ pub fn keep_old_scaling(ci: *const c_void, buf: &mut [u64; 13], st: &mut [u64; 4
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: buf is 0x68 bytes; safe_read validates the source range.
         let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, 0x68) };
-        if ci.is_null() || !safe_read(ci as usize, b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != ST_SWAPCHAIN_CI {
+        if ci.is_null() || !safe_read(ci as usize, b) || u32_at(&b, 0) != ST_SWAPCHAIN_CI {
             return ci;
         }
         let old = buf[12]; // oldSwapchain @0x60
@@ -149,9 +149,9 @@ fn note_created(dev: usize, ci: *const c_void, out: *mut u64, via: &'static str)
         let mut b = [0u8; 0x68];
         let (surface, old, scaling) = if safe_read(ci as usize, &mut b) {
             (
-                u64::from_le_bytes(b[0x18..0x20].try_into().unwrap_or_default()),
-                u64::from_le_bytes(b[0x60..0x68].try_into().unwrap_or_default()),
-                scaling_in_chain(u64::from_le_bytes(b[8..16].try_into().unwrap_or_default())),
+                u64_at(&b, 0x18),
+                u64_at(&b, 0x60),
+                scaling_in_chain(u64_at(&b, 8)),
             )
         } else {
             (0, 0, None)
@@ -180,8 +180,8 @@ pub fn pnext_types(first: u64) -> Vec<u32> {
         if !safe_read(next, &mut h) {
             break;
         }
-        chain.push(u32::from_le_bytes(h[0..4].try_into().unwrap_or_default()));
-        next = u64::from_le_bytes(h[8..16].try_into().unwrap_or_default()) as usize;
+        chain.push(u32_at(&h, 0));
+        next = u64_at(&h, 8) as usize;
     }
     chain
 }
@@ -233,8 +233,8 @@ fn note_failed(ci: *const c_void, r: i32, via: &'static str) {
             log(&format!("FG: real vkCreateSwapchainKHR through {via} FAILED ({r}), failure {n} in a row"));
             return;
         }
-        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
-        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
+        let u32_at = |o: usize| u32_at(&b, o);
+        let u64_at = |o: usize| u64_at(&b, o);
         let chain = pnext_types(u64_at(8));
         log(&format!(
             "FG: real vkCreateSwapchainKHR through {via} FAILED ({r} = {}), failure {n} in a row: flags {:#x}, surface {:#x}, images {}, format {}, colour space {}, {}x{}, usage {:#x}, present mode {}, oldSwapchain {:#x}, pNext sTypes {chain:?}",
@@ -466,9 +466,7 @@ pub fn destroy_orphans(keep: &[u64], why: &str) -> usize {
         log("FG: real swap-chains still alive but no real vkDestroySwapchainKHR known -> left alone");
         return 0;
     }
-    if let Some(v) = gpu::Vk::get() {
-        gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-    }
+    gpu::wait_idle();
     let now = crate::ms_since_start() as u64;
     for r in &orphans {
         log(&format!(

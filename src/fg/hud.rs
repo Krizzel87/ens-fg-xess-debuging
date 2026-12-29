@@ -202,13 +202,6 @@ pub fn wrap(name: &str, r: Pfn) -> Option<Pfn> {
     Some(w)
 }
 
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default())
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default())
-}
-
 unsafe extern "system" fn w_create_view(dev: usize, ci: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
     type F = unsafe extern "system" fn(usize, *const c_void, *const c_void, *mut u64) -> i32;
     // SAFETY: Streamline's vkCreateImageView, original arguments.

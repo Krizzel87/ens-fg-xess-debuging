@@ -188,7 +188,7 @@ pub(crate) fn file_version(path: &Path) -> Option<(u32, u32, u32, u32)> {
         if at < start || at + 52 > start + buf.len() {
             return None;
         }
-        let rd = |o: usize| u32::from_le_bytes(buf[at - start + o..at - start + o + 4].try_into().unwrap_or_default());
+        let rd = |o: usize| u32_at(&buf, at - start + o);
         if rd(0) != 0xFEEF_04BD {
             return None;
         }
@@ -292,7 +292,7 @@ unsafe extern "system" fn h_ngx_init(id: u64, data: usize, inst: usize, pd: usiz
             return false;
         }
         paths.push(p.as_ptr() as usize);
-        let (list, n) = (u64::from_le_bytes(ci[0..8].try_into().unwrap_or_default()) as usize, u32::from_le_bytes(ci[8..12].try_into().unwrap_or_default()));
+        let (list, n) = (u64_at(&ci, 0) as usize, u32_at(&ci, 8));
         for i in 0..n.min(16) as usize {
             match safe_read_u64(list + i * 8) {
                 Some(q) if q != 0 => paths.push(q as usize),
@@ -450,7 +450,7 @@ unsafe extern "system" fn h_frame(fb: usize, u: usize, sizes: usize, r9: usize) 
         if u == 0 || !safe_read(u, &mut b) {
             return;
         }
-        let ctx = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap_or_default());
+        let ctx = u64_at(&b, 0x10);
         if b[0] != 2 || ctx == 0 || b[0x29] == 0 || b[0x2c] != 0 || !writable(u + 0x2c, 1) {
             return;
         }

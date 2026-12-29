@@ -374,9 +374,7 @@ pub fn destroy_real(dev: usize, sc: u64, why: &str) {
     if sc == 0 || d == 0 {
         return;
     }
-    if let Some(v) = Vk::get() {
-        vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-    }
+    gpu::wait_idle();
     super::realsc::note_destroyed(sc);
     // SAFETY: real vkDestroySwapchainKHR on a real swap-chain FidelityFX created and gave up
     // (its own destroy was held back); nobody presents to it; GPU idle.
@@ -683,11 +681,11 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     let mut c = [0u64; 9];
     // SAFETY: c is 0x48 bytes; safe_read validates the source range.
     let cb = unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr() as *mut u8, 0x48) };
-    if !safe_read(ci, cb) || u32::from_le_bytes(cb[0..4].try_into().ok()?) != 3 {
+    if !safe_read(ci, cb) || u32_at(&cb, 0) != 3 {
         return None;
     }
-    let n = u32::from_le_bytes(cb[0x14..0x18].try_into().ok()?) as usize;
-    let arr = u64::from_le_bytes(cb[0x18..0x20].try_into().ok()?) as usize;
+    let n = u32_at(&cb, 0x14) as usize;
+    let arr = u64_at(&cb, 0x18) as usize;
     if n == 0 || n > 32 || arr == 0 {
         return None;
     }
@@ -700,9 +698,9 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
         }
         entries.push(e);
     }
-    let fam_of = |e: &[u8; 0x28]| u32::from_le_bytes(e[0x14..0x18].try_into().unwrap_or_default());
-    let cnt_of = |e: &[u8; 0x28]| u32::from_le_bytes(e[0x18..0x1c].try_into().unwrap_or_default());
-    let flags_of = |e: &[u8; 0x28]| u32::from_le_bytes(e[0x10..0x14].try_into().unwrap_or_default());
+    let fam_of = |e: &[u8; 0x28]| u32_at(&e, 0x14);
+    let cnt_of = |e: &[u8; 0x28]| u32_at(&e, 0x18);
+    let flags_of = |e: &[u8; 0x28]| u32_at(&e, 0x10);
     // queue families (VkQueueFamilyProperties: 24 bytes, flags @0, count @4)
     let fprops = proc(s.module, "vkGetPhysicalDeviceQueueFamilyProperties");
     let fpresent = proc(s.module, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
@@ -717,7 +715,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     vk!(fprops, fn(usize, *mut u32, *mut u8), pd, &mut nf2, props.as_mut_ptr());
     let fams: Vec<(u32, u32, bool)> = (0..nf2.min(nf) as usize)
         .map(|f| {
-            let flags = u32::from_le_bytes(props[f * 24..f * 24 + 4].try_into().unwrap_or_default());
+            let flags = u32_at(&props, f * 24);
             let count = u32::from_le_bytes(props[f * 24 + 4..f * 24 + 8].try_into().unwrap_or_default());
             let present = vk!(fpresent, fn(usize, u32) -> u32, pd, f as u32) != 0;
             (flags, count, present)
@@ -759,7 +757,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
         match infos.iter().position(|e| fam_of(e) == fam && flags_of(e) == 0) {
             Some(i) => {
                 let old = cnt_of(&infos[i]);
-                let p_old = u64::from_le_bytes(infos[i][0x20..0x28].try_into().ok()?) as usize;
+                let p_old = u64_at(&infos[i], 0x20) as usize;
                 let mut p = vec![0f32; old as usize];
                 // SAFETY: p is `old` f32s; safe_read validates the source range.
                 let pb = unsafe { std::slice::from_raw_parts_mut(p.as_mut_ptr() as *mut u8, old as usize * 4) };
@@ -794,7 +792,7 @@ pub fn plan_queues(pd: usize, ci: usize) -> Option<QueuePlan> {
     let mut ib = vec![0u64; infos.len() * 5];
     for (k, e) in infos.iter().enumerate() {
         for j in 0..5 {
-            ib[k * 5 + j] = u64::from_le_bytes(e[j * 8..j * 8 + 8].try_into().ok()?);
+            ib[k * 5 + j] = u64_at(&e, j * 8);
         }
     }
     let mut new_ci = c.to_vec();
@@ -921,7 +919,7 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
     ci[1] = 0;
     // SAFETY: ci is 0x68 bytes of plain data.
     let cib = unsafe { std::slice::from_raw_parts(ci.as_ptr() as *const u8, 0x68) };
-    let u = |o: usize| u32::from_le_bytes(cib[o..o + 4].try_into().unwrap_or_default());
+    let u = |o: usize| u32_at(&cib, o);
     let (fmt, cs, w, h) = (u(0x24), u(0x28), u(0x2c), u(0x30));
     let bb = surface_format(fmt);
     if bb == 0 || w == 0 || h == 0 {
@@ -951,8 +949,8 @@ fn create_chain_inner(dev: usize, ci: &[u64; 13]) -> Option<u64> {
             chain.push("unreadable".to_string());
             break;
         }
-        chain.push(u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()).to_string());
-        p = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default()) as usize;
+        chain.push(u32_at(&b, 0).to_string());
+        p = u64_at(&b, 8) as usize;
     }
     log(&format!(
         "FSR: creating the FidelityFX swap-chain: flags {:#x}, minImageCount {}, usage {:#x}, sharing {}, present mode {}, game pNext [{}] (left out), present queue {:#x} (family {}), acquire queue {:#x} (family {})",
@@ -1130,9 +1128,7 @@ pub fn teardown(dev: usize, why: &str) {
         let Some(f) = ffx() else { return };
         // stop generation first: waits for queued presents and ends the presenter thread
         let _ = configure(f, &c, false, FfxRes::default());
-        if let Some(v) = Vk::get() {
-            vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-        }
+        gpu::wait_idle();
         FG_CTX.store(0, SeqCst);
         let mut fc = c.fg_ctx;
         let mut sc = c.sc_ctx;
@@ -1164,7 +1160,7 @@ static HDR_META: Mutex<Option<[u8; 0x40]>> = Mutex::new(None);
 /// Keeps a copy of the game's HDR metadata (fg.rs w_set_hdr, every call).
 pub fn remember_hdr(meta: *const c_void) {
     let mut b = [0u8; 0x40];
-    if safe_read(meta as usize, &mut b) && u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) == 1000105000 {
+    if safe_read(meta as usize, &mut b) && u32_at(&b, 0) == 1000105000 {
         b[8..16].copy_from_slice(&[0u8; 8]); // pNext: not ours to keep
         if let Ok(mut g) = HDR_META.lock() {
             *g = Some(b);

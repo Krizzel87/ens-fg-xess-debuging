@@ -26,6 +26,11 @@ pub(super) fn put64(b: &mut [u8], o: usize, v: u64) {
     b[o..o + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+/// Waits until the game's device is idle: the call's result, None without the Vulkan functions.
+pub(super) fn wait_idle() -> Option<i32> {
+    Vk::get().map(|v| vk!(v.wait_idle, fn(usize) -> i32, v.dev))
+}
+
 pub(super) struct Vk {
     pub dev: usize,
     pub create_shader: usize,
@@ -171,7 +176,7 @@ pub(super) fn make_image(v: &Vk, w: u32, h: u32, format: u32, usage: u32) -> Opt
     let mut out = Img { image: img, w, h, ..Default::default() };
     let mut req = [0u8; 0x18];
     vk!(v.mem_req, fn(usize, u64, *mut u8), v.dev, img, req.as_mut_ptr());
-    let bits = u32::from_le_bytes(req[0x10..0x14].try_into().unwrap_or_default());
+    let bits = u32_at(&req, 0x10);
     let Some(mt) = super::hud::mem_type(bits) else {
         log("GPU: no device-local memory type");
         free_image(v, out);
@@ -242,7 +247,7 @@ pub(super) fn make_buffer(v: &Vk, size: u64, usage: u32) -> Option<u64> {
     }
     let mut req = [0u8; 0x18];
     vk!(v.buf_req, fn(usize, u64, *mut u8), v.dev, buf, req.as_mut_ptr());
-    let mt = super::hud::mem_type(u32::from_le_bytes(req[0x10..0x14].try_into().ok()?))?;
+    let mt = super::hud::mem_type(u32_at(&req, 0x10))?;
     let mut ai = [0u8; 0x20];
     put32(&mut ai, 0, 5);
     ai[0x10..0x18].copy_from_slice(&req[0..8]);

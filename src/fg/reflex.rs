@@ -93,7 +93,7 @@ unsafe extern "system" fn w_mode(dev: usize, sc: u64, info: *const c_void) -> i3
         // minimumIntervalUs @0x18 (null info = off)
         let mut b = [0u8; 0x1c];
         let ok = !info.is_null() && safe_read(info as usize, &mut b);
-        let u = |o: usize| if ok { u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default()) } else { 0 };
+        let u = |o: usize| if ok { u32_at(&b, o) } else { 0 };
         if let Ok(mut g) = GAME_MODE.lock() {
             *g = Some(GameMode { dev, sc, on: u(0x10), boost: u(0x14), min_interval_us: u(0x18) });
         }
@@ -109,7 +109,7 @@ unsafe extern "system" fn w_mode(dev: usize, sc: u64, info: *const c_void) -> i3
 fn signal_now(dev: usize, info: *const c_void) -> bool {
     // sType @0, pNext @8, signalSemaphore @0x10, value @0x18
     let mut b = [0u8; 0x20];
-    if info.is_null() || !safe_read(info as usize, &mut b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != ST_SLEEP_INFO {
+    if info.is_null() || !safe_read(info as usize, &mut b) || u32_at(&b, 0) != ST_SLEEP_INFO {
         return false;
     }
     static SIGNAL: OnceLock<usize> = OnceLock::new();
@@ -130,8 +130,8 @@ fn signal_now(dev: usize, info: *const c_void) -> bool {
     let si = SignalInfo {
         s_type: ST_SEMAPHORE_SIGNAL_INFO,
         next: 0,
-        semaphore: u64::from_le_bytes(b[0x10..0x18].try_into().unwrap_or_default()),
-        value: u64::from_le_bytes(b[0x18..0x20].try_into().unwrap_or_default()),
+        semaphore: u64_at(&b, 0x10),
+        value: u64_at(&b, 0x18),
     };
     // SAFETY: the real vkSignalSemaphore of this device; the struct outlives the call; semaphore
     // and value are the ones the game just asked the driver to signal.

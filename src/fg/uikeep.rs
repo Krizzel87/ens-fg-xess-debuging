@@ -117,7 +117,7 @@ fn sem_list(p: u64, n: u32) -> Vec<(u64, u64)> {
     if b.is_empty() || !safe_read(p as usize, &mut b) {
         return Vec::new();
     }
-    let u = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
+    let u = |b: &[u8], o: usize| u64_at(&b, o);
     b.chunks_exact(0x30).map(|c| (u(c, 0x10), u(c, 0x18))).collect()
 }
 
@@ -133,8 +133,8 @@ pub fn on_submit(n: u32, infos: *const c_void) {
             if !safe_read(infos as usize + i * 0x40, &mut b) {
                 return;
             }
-            let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
-            let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default());
+            let u32_at = |o: usize| u32_at(&b, o);
+            let u64_at = |o: usize| u64_at(&b, o);
             let (w, s) = (sem_list(u64_at(0x18), u32_at(0x14)), sem_list(u64_at(0x38), u32_at(0x30)));
             if let Ok(mut t) = TAGS.lock() {
                 follow(&mut t, &w, &s);
@@ -182,7 +182,7 @@ struct RealSc {
 static REAL: Mutex<Vec<RealSc>> = Mutex::new(Vec::new());
 /// `ci` = the 0x68 bytes of its VkSwapchainCreateInfoKHR
 pub fn real_created(sc: u64, ci: &[u8; 0x68]) {
-    let u = |o: usize| u32::from_le_bytes(ci[o..o + 4].try_into().unwrap_or_default());
+    let u = |o: usize| u32_at(&ci, o);
     if let Ok(mut g) = REAL.lock() {
         g.retain(|r| r.sc != sc);
         if g.len() < 8 {
@@ -337,11 +337,11 @@ fn present_waits(info: *const c_void) -> Option<Vec<u64>> {
     if !safe_read(info as usize, &mut b) {
         return None;
     }
-    let n = u32::from_le_bytes(b[0x10..0x14].try_into().ok()?);
+    let n = u32_at(&b, 0x10);
     if n > 8 {
         return None;
     }
-    let p = u64::from_le_bytes(b[0x18..0x20].try_into().ok()?) as usize;
+    let p = u64_at(&b, 0x18) as usize;
     (0..n as usize).map(|i| safe_read_u64(p + i * 8)).collect()
 }
 /// (swap-chain, image index) of a present with one swap-chain.
@@ -350,7 +350,7 @@ fn present_image(info: *const c_void) -> Option<(u64, u32)> {
     if !safe_read(info as usize, &mut b) || b[0x20..0x24] != 1u32.to_le_bytes() {
         return None;
     }
-    let p = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or_default()) as usize;
+    let p = |o: usize| u64_at(&b, o) as usize;
     let mut i = [0u8; 4];
     safe_read(p(0x30), &mut i).then_some((safe_read_u64(p(0x28))?, u32::from_le_bytes(i)))
 }

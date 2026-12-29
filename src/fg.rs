@@ -313,15 +313,6 @@ struct Sl {
 pub static SL_MODULE: AtomicUsize = AtomicUsize::new(0);
 static SL_FUNCS: OnceLock<Option<Sl>> = OnceLock::new();
 
-/// Runs `f` with DEPTH raised so anything Streamline resolves through our exports meanwhile
-/// goes to the real loader.
-fn in_sl<R>(f: impl FnOnce() -> R) -> R {
-    DEPTH.with(|d| d.set(d.get() + 1));
-    let r = f();
-    DEPTH.with(|d| d.set(d.get() - 1));
-    r
-}
-
 fn sl() -> Option<&'static Sl> {
     if SL_DOWN.load(SeqCst) {
         return None;
@@ -612,12 +603,12 @@ fn release_dlssg(why: &str) {
         return;
     }
     let f = proc(SL_MODULE.load(SeqCst) as HMODULE, "slFreeResources");
-    let (Some(v), true) = (gpu::Vk::get(), f != 0) else {
+    if f == 0 || gpu::Vk::get().is_none() {
         log("FG: DLSS-G cannot be released early (slFreeResources or Vulkan functions missing)");
         return;
-    };
+    }
     let t = std::time::Instant::now();
-    let idle = gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
+    let idle = gpu::wait_idle().unwrap_or(-1);
     if idle != 0 {
         log(&format!("FG: DLSS-G not released early: vkDeviceWaitIdle -> {idle}"));
         return;
@@ -637,12 +628,19 @@ fn release_dlssg(why: &str) {
     }
 }
 
-fn log_state(fr: &Frame, s: &Sl) {
-    let Some(f) = s.dlssg_state else { return };
+/// DLSS-G's state as Streamline reports it: (result, state); None without the plugin. Each query
+/// starts Streamline's count of presented frames anew.
+fn dlssg_state(s: &Sl) -> Option<(i32, DlssgState)> {
+    let f = s.dlssg_state?;
     // SAFETY: zeroed POD with header filled; SL writes into it.
     let mut st: DlssgState = unsafe { std::mem::zeroed() };
     st.b = base(G_DLSSG_STATE, 4);
     let r = in_sl(|| unsafe { f(&VP, &mut st, std::ptr::null()) });
+    Some((r, st))
+}
+
+fn log_state(fr: &Frame, s: &Sl) {
+    let Some((r, st)) = dlssg_state(s) else { return };
     log(&format!(
         "FG: state rc={r} status={:#x} presented/frame={} max={} minWH={} vram={}MB vsyncOK={} (frame {})",
         st.status, st.frames_presented, st.frames_max, st.min_wh, st.vram >> 20, st.vsync_ok, fr.n
@@ -652,11 +650,7 @@ fn log_state(fr: &Frame, s: &Sl) {
 /// DLSS-G reports an error, or the swap-chain is below its minimum size: (status, min size).
 /// None = fine (or not known).
 fn dlssg_problem(s: &Sl) -> Option<(u32, u32)> {
-    let f = s.dlssg_state?;
-    // SAFETY: zeroed POD with header filled; SL writes into it.
-    let mut st: DlssgState = unsafe { std::mem::zeroed() };
-    st.b = base(G_DLSSG_STATE, 4);
-    let r = in_sl(|| unsafe { f(&VP, &mut st, std::ptr::null()) });
+    let (r, st) = dlssg_state(s)?;
     if r != 0 {
         return None;
     }
@@ -691,11 +685,7 @@ fn pause_for_window(why: &str, suboptimal: bool) {
 
 /// Frames Streamline presented since the last call (once per game frame -> per frame).
 fn frames_presented(s: &Sl) -> Option<u32> {
-    let f = s.dlssg_state?;
-    // SAFETY: zeroed POD with header filled; SL writes into it.
-    let mut st: DlssgState = unsafe { std::mem::zeroed() };
-    st.b = base(G_DLSSG_STATE, 4);
-    let r = in_sl(|| unsafe { f(&VP, &mut st, std::ptr::null()) });
+    let (r, st) = dlssg_state(s)?;
     (r == 0 && st.frames_presented > 0).then_some(st.frames_presented)
 }
 
@@ -745,11 +735,7 @@ fn query_caps(s: &Sl) {
         true
     };
     let mut max_mult = 0;
-    if let (true, Some(gs)) = (supported, s.dlssg_state) {
-        // SAFETY: zeroed POD with header filled; SL writes into it.
-        let mut st: DlssgState = unsafe { std::mem::zeroed() };
-        st.b = base(G_DLSSG_STATE, 4);
-        let r = in_sl(|| unsafe { gs(&VP, &mut st, std::ptr::null()) });
+    if let Some((r, st)) = supported.then(|| dlssg_state(s)).flatten() {
         if r == 0 {
             max_mult = (st.frames_max + 1).clamp(1, 6);
         }
@@ -772,13 +758,7 @@ fn query_caps(s: &Sl) {
 /// Streamline's maximum again (only ever raised). `frames_max` does not reset on a query, but the
 /// presented count does: at most every 300 frames, and only with MFG-Unlocker.
 fn refresh_max(s: &Sl) {
-    let Some(f) = s.dlssg_state else { return };
-    // SAFETY: zeroed POD with header filled; SL writes into it.
-    let mut st: DlssgState = unsafe { std::mem::zeroed() };
-    st.b = base(G_DLSSG_STATE, 4);
-    if in_sl(|| unsafe { f(&VP, &mut st, std::ptr::null()) }) != 0 {
-        return;
-    }
+    let Some((0, st)) = dlssg_state(s) else { return };
     let max = (st.frames_max.min(5) + 1).max(2);
     if max > CAP_MAX_MULT.load(Relaxed) {
         CAP_MAX_MULT.store(max, SeqCst);
@@ -1440,18 +1420,13 @@ pub(crate) fn xefg_release_window(dev: usize, old: u64, alloc: *const c_void) {
     // FidelityFX's threads submit and present until it is torn down: before the wait below
     let old_ffx = fsr::owns(old);
     fsr::teardown_keep_window(dev, "switch to XeSS FG");
-    if let Some(v) = gpu::Vk::get() {
-        gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-    }
+    gpu::wait_idle();
     release_dlssg("switch to XeSS FG");
     if old != 0 && !is_dead(old) {
         dead_add(old);
         live_remove(old);
         if !old_ffx {
-            let prev = DEFERRED.lock().ok().and_then(|mut g| g.replace(Deferred { sc: old, dev, alloc: alloc as usize }));
-            if let Some(p) = prev {
-                destroy_now(&p, "a newer swap-chain is held back");
-            }
+            hold_back(Deferred { sc: old, dev, alloc: alloc as usize });
         }
     }
     log_swapchain_state("backend switch towards XeSS FG: after");
@@ -1467,7 +1442,7 @@ pub(crate) fn xefg_take_inputs() -> Option<Inputs> {
 
 /// (format, width, height, usage) of a render target the game created.
 pub(crate) fn xefg_image(img: u64) -> Option<(u32, u32, u32, u32)> {
-    IMAGES.lock().ok()?.as_ref()?.get(&img).map(|i| (i.format, i.w, i.h, i.usage))
+    image_info(img).map(|i| (i.format, i.w, i.h, i.usage))
 }
 
 /// Our replacement swap-chain bypasses w_create_swapchain: the main-view filter needs the size.
@@ -1549,6 +1524,10 @@ struct ImgInfo {
     usage: u32,
 }
 static IMAGES: Mutex<Option<HashMap<u64, ImgInfo>>> = Mutex::new(None);
+/// A render target the game created.
+fn image_info(img: u64) -> Option<ImgInfo> {
+    IMAGES.lock().ok()?.as_ref()?.get(&img).copied()
+}
 /// images whose layout we follow (depth, motion vectors) and their last barrier layout
 static WATCH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static LAYOUT: [AtomicU32; 2] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
@@ -2029,8 +2008,17 @@ struct Deferred {
 }
 static DEFERRED: Mutex<Option<Deferred>> = Mutex::new(None);
 
+// A panic elsewhere does not matter to these two: the slot is always whole, and a swap-chain
+// forgotten in it would keep the window for good.
 fn take_deferred() -> Option<Deferred> {
-    DEFERRED.lock().ok().and_then(|mut g| g.take())
+    DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+/// Holds `d` back for the game's next create; an older held-back one goes now.
+fn hold_back(d: Deferred) {
+    let prev = DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).replace(d);
+    if let Some(p) = prev {
+        destroy_now(&p, "a newer swap-chain is held back");
+    }
 }
 
 fn destroy_now(d: &Deferred, why: &str) {
@@ -2086,10 +2074,7 @@ unsafe extern "system" fn w_destroy_swapchain(dev: usize, sc: u64, alloc: *const
     }
     if sc != 0 && orig(W_CREATE_SWAPCHAIN) != 0 {
         // hold it back for the next create (see above); an older held-back one goes now
-        let prev = DEFERRED.lock().ok().and_then(|mut g| g.replace(Deferred { sc, dev, alloc: alloc as usize }));
-        if let Some(p) = prev {
-            destroy_now(&p, "a newer swap-chain is held back");
-        }
+        hold_back(Deferred { sc, dev, alloc: alloc as usize });
         log(&format!("FG: the game destroys swap-chain {sc:#x}: held back until its next swap-chain, which replaces it"));
         return;
     }
@@ -2166,10 +2151,10 @@ unsafe extern "system" fn w_create_image(dev: usize, ci: *const c_void, alloc: *
         let _ = catch_unwind(|| {
             let mut b = [0u8; 0x40];
             let img = safe_read_u64(out as usize).unwrap_or(0);
-            if img == 0 || !safe_read(ci as usize, &mut b) || u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) != 14 {
+            if img == 0 || !safe_read(ci as usize, &mut b) || u32_at(&b, 0) != 14 {
                 return;
             }
-            let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
+            let u = |o: usize| u32_at(&b, o);
             let info = ImgInfo { flags: u(16), format: u(24), w: u(28), h: u(32), mips: u(40), layers: u(44), usage: u(56) };
             // render targets only (colour / depth attachment or storage)
             if info.usage & (0x08 | 0x10 | 0x20) == 0 {
@@ -2205,26 +2190,43 @@ unsafe extern "system" fn w_destroy_image(dev: usize, img: u64, alloc: *const c_
     unsafe { std::mem::transmute::<usize, F>(orig(W_DESTROY_IMAGE))(dev, img, alloc) }
 }
 
-#[allow(clippy::too_many_arguments)]
 const LAYOUT_PRESENT: u32 = 1000001002;
-unsafe extern "system" fn w_barrier(cmd: usize, src: u32, dst: u32, dep: u32, nm: u32, pm: *const c_void, nb: u32, pb: *const c_void, ni: u32, pi: *const u8) {
-    let watch = (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) != 0;
-    if ni > 0 && !pi.is_null() && (watch || overlay::visible() || crate::xefg::tracking()) {
-        let _ = catch_unwind(|| {
-            for k in 0..ni.min(4096) as usize {
-                // VkImageMemoryBarrier: 0x48 bytes, oldLayout @0x18, newLayout @0x1c, image @0x28
-                let mut b = [0u8; 0x30];
-                if safe_read(pi as usize + k * 0x48, &mut b) {
-                    let img = u64::from_le_bytes(b[0x28..0x30].try_into().unwrap_or_default());
-                    let old = u32::from_le_bytes(b[0x18..0x1c].try_into().unwrap_or_default());
-                    let new = u32::from_le_bytes(b[0x1c..0x20].try_into().unwrap_or_default());
-                    note_barrier_image(img, new);
-                    if new == LAYOUT_PRESENT && old != LAYOUT_PRESENT {
-                        overlay::on_present_barrier(cmd, img, old);
-                    }
-                }
+/// Where an image barrier has its oldLayout (newLayout follows) and image, and its size.
+struct BarrierAt {
+    old: usize,
+    image: usize,
+    size: usize,
+}
+/// VkImageMemoryBarrier / VkImageMemoryBarrier2
+const BARRIER_1: BarrierAt = BarrierAt { old: 0x18, image: 0x28, size: 0x48 };
+const BARRIER_2: BarrierAt = BarrierAt { old: 0x30, image: 0x40, size: 0x60 };
+
+/// Does anybody follow image layouts now? Asked before anything of the game's is read.
+fn barriers_wanted() -> bool {
+    (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) != 0 || overlay::visible() || crate::xefg::tracking()
+}
+/// The game's `n` image barriers at `p`, just before they are recorded.
+fn scan_barriers(cmd: usize, p: usize, n: u32, at: &BarrierAt) {
+    if p == 0 {
+        return;
+    }
+    let mut b = [0u8; 0x48];
+    let b = &mut b[..at.image + 8];
+    for k in 0..n.min(4096) as usize {
+        if safe_read(p + k * at.size, b) {
+            let (old, new, img) = (u32_at(&b, at.old), u32_at(&b, at.old + 4), u64_at(&b, at.image));
+            note_barrier_image(img, new);
+            if new == LAYOUT_PRESENT && old != LAYOUT_PRESENT {
+                overlay::on_present_barrier(cmd, img, old);
             }
-        });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn w_barrier(cmd: usize, src: u32, dst: u32, dep: u32, nm: u32, pm: *const c_void, nb: u32, pb: *const c_void, ni: u32, pi: *const u8) {
+    if ni > 0 && barriers_wanted() {
+        let _ = catch_unwind(|| scan_barriers(cmd, pi as usize, ni, &BARRIER_1));
     }
     type F = unsafe extern "system" fn(usize, u32, u32, u32, u32, *const c_void, u32, *const c_void, u32, *const u8);
     // SAFETY: Streamline's vkCmdPipelineBarrier, original arguments.
@@ -2232,29 +2234,14 @@ unsafe extern "system" fn w_barrier(cmd: usize, src: u32, dst: u32, dep: u32, nm
 }
 
 fn scan_dep_info(cmd: usize, dep: usize) {
-    if (WATCH[0].load(Relaxed) | WATCH[1].load(Relaxed)) == 0 && !overlay::visible() && !crate::xefg::tracking() {
+    if !barriers_wanted() {
         return;
     }
     let _ = catch_unwind(|| {
         // VkDependencyInfo: imageMemoryBarrierCount @0x30, pImageMemoryBarriers @0x38
         let mut d = [0u8; 0x40];
-        if !safe_read(dep, &mut d) {
-            return;
-        }
-        let n = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap_or_default()) as usize;
-        let p = u64::from_le_bytes(d[0x38..0x40].try_into().unwrap_or_default()) as usize;
-        for k in 0..n.min(4096) {
-            // VkImageMemoryBarrier2: 0x60 bytes, oldLayout @0x30, newLayout @0x34, image @0x40
-            let mut b = [0u8; 0x48];
-            if p != 0 && safe_read(p + k * 0x60, &mut b) {
-                let img = u64::from_le_bytes(b[0x40..0x48].try_into().unwrap_or_default());
-                let old = u32::from_le_bytes(b[0x30..0x34].try_into().unwrap_or_default());
-                let new = u32::from_le_bytes(b[0x34..0x38].try_into().unwrap_or_default());
-                note_barrier_image(img, new);
-                if new == LAYOUT_PRESENT && old != LAYOUT_PRESENT {
-                    overlay::on_present_barrier(cmd, img, old);
-                }
-            }
+        if safe_read(dep, &mut d) {
+            scan_barriers(cmd, u64_at(&d, 0x38) as usize, u32_at(&d, 0x30), &BARRIER_2);
         }
     });
 }
@@ -2290,14 +2277,14 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     let _ = catch_unwind(|| {
         // VkSwapchainCreateInfoKHR: sType 1000001000 @0, imageFormat @0x24, imageColorSpace @0x28
         let mut b = [0u8; 0x2c];
-        if safe_read(ci as usize, &mut b) && u32::from_le_bytes(b[0..4].try_into().unwrap_or_default()) == 1000001000 {
-            let fmt = u32::from_le_bytes(b[0x24..0x28].try_into().unwrap_or_default());
+        if safe_read(ci as usize, &mut b) && u32_at(&b, 0) == 1000001000 {
+            let fmt = u32_at(&b, 0x24);
             SWAP_FMT.store(fmt, Relaxed);
-            hud::note_swapchain(fmt, u32::from_le_bytes(b[0x28..0x2c].try_into().unwrap_or_default()));
+            hud::note_swapchain(fmt, u32_at(&b, 0x28));
             let mut e = [0u8; 8];
             if safe_read(ci as usize + 0x2c, &mut e) {
-                hud::SWAP_W.store(u32::from_le_bytes(e[0..4].try_into().unwrap_or_default()), Relaxed);
-                hud::SWAP_H.store(u32::from_le_bytes(e[4..8].try_into().unwrap_or_default()), Relaxed);
+                hud::SWAP_W.store(u32_at(&e, 0), Relaxed);
+                hud::SWAP_H.store(u32_at(&e, 4), Relaxed);
             }
         }
     });
@@ -2314,15 +2301,15 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     let mut named_old = 0u64;
     // SAFETY: copy is 0x68 bytes; safe_read validates the source range.
     let bytes = unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr() as *mut u8, 0x68) };
-    if safe_read(ci as usize, bytes) && u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000 {
-        let usage = u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap_or_default());
+    if safe_read(ci as usize, bytes) && u32_at(&bytes, 0) == 1000001000 {
+        let usage = u32_at(&bytes, 0x38);
         if usage & 0x2 == 0 {
             bytes[0x38..0x3c].copy_from_slice(&(usage | 0x2).to_le_bytes());
             added_dst = true;
             ci_used = copy.as_ptr() as *const c_void;
         }
         // an oldSwapchain we already destroyed for the game must not reach Streamline / the driver
-        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        let old = u64_at(&bytes, 0x60);
         named_old = old;
         if is_dead(old) {
             bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
@@ -2330,7 +2317,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             log(&format!("FG: the game names {old:#x} as oldSwapchain, which was already destroyed -> left out"));
         }
         if catch_unwind(fg_selected).unwrap_or(false) {
-            let pm = u32::from_le_bytes(bytes[0x58..0x5c].try_into().unwrap_or_default());
+            let pm = u32_at(&bytes, 0x58);
             if pm != 0 {
                 bytes[0x58..0x5c].copy_from_slice(&0u32.to_le_bytes());
                 ci_used = copy.as_ptr() as *const c_void;
@@ -2348,8 +2335,8 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     // create fails: frozen picture). It is handed over as oldSwapchain of FidelityFX's real
     // swap-chain and destroyed right after. Everything else is destroyed first (GPU idle). The
     // game's own later destroy of an old one does nothing (DEAD).
-    if u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000 {
-        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+    if u32_at(&bytes, 0) == 1000001000 {
+        let old = u64_at(&bytes, 0x60);
         let want_ffx = catch_unwind(|| wanted_output() == Output::FidelityFX).unwrap_or(false);
         let old_ffx = fsr::owns(old);
         if want_ffx || old_ffx {
@@ -2357,16 +2344,14 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             log_swapchain_state(&format!(
                 "backend switch towards {}: before; game's create names oldSwapchain {old:#x}, pNext sTypes {:?}",
                 if want_ffx { "FidelityFX" } else { "Streamline" },
-                realsc::pnext_types(u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()))
+                realsc::pnext_types(u64_at(&bytes, 8))
             ));
             // FidelityFX's own threads still submit and present until it is torn down: stop them
             // before waiting for the device (vkDeviceWaitIdle needs every queue left alone)
             if old_ffx {
                 fsr::teardown_keep_window(dev, "the game re-creates its swap-chain");
             }
-            if let Some(v) = gpu::Vk::get() {
-                gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-            }
+            gpu::wait_idle();
             // no present reaches Streamline while FidelityFX has the window: DLSS-G would stay
             // loaded all that time
             if want_ffx {
@@ -2391,7 +2376,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             }
             // handed over only towards FidelityFX, and only if it is a real swap-chain of this
             // surface; otherwise destroyed now
-            let surface = u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap_or_default());
+            let surface = u64_at(&bytes, 0x18);
             if holder.as_ref().is_some_and(|h| !want_ffx || !realsc::is_live(h.sc, surface)) {
                 if let Some(h) = holder.take() {
                     destroy_now(&h, "backend switch: the window must be free");
@@ -2416,7 +2401,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             if want_ffx {
                 let mut c13 = [0u64; 13];
                 for (k, w) in c13.iter_mut().enumerate() {
-                    *w = u64::from_le_bytes(bytes[k * 8..k * 8 + 8].try_into().unwrap_or_default());
+                    *w = u64_at(&bytes, k * 8);
                 }
                 fsr::hand_over(keep.first().copied().unwrap_or(0));
                 let made = fsr::create_chain(dev, &c13);
@@ -2435,17 +2420,13 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                     if made.is_some() || used {
                         // retired by FidelityFX's real create (or its failed attempt)
                         destroy_now(&h, if made.is_some() { "replaced by the FidelityFX swap-chain" } else { "retired by the failed FidelityFX create" });
-                    } else if let Ok(mut g) = DEFERRED.lock() {
+                    } else {
                         // FidelityFX failed: the window is still held by it. Destroying it before
                         // the Streamline fallback can leave the window busy for good (every later
                         // create: NATIVE_WINDOW_IN_USE, frozen game), so the fallback below
                         // retires it through oldSwapchain like any other re-creation.
                         log(&format!("FG: swap-chain {:#x} kept for the Streamline fallback (passed as its oldSwapchain)", h.sc));
-                        if let Some(p) = g.replace(h) {
-                            destroy_now(&p, "a newer swap-chain is held back");
-                        }
-                    } else {
-                        destroy_now(&h, "the FidelityFX swap-chain failed");
+                        hold_back(h);
                     }
                 }
                 if let Some(h) = made {
@@ -2455,7 +2436,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                         unsafe { out.write_unaligned(h) };
                     }
                     // FidelityFX keeps our TRANSFER_DST in the image usage (FPS overlay)
-                    overlay::SWAP_HAS_DST.store(added_dst || (u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap_or_default()) & 2) != 0, SeqCst);
+                    overlay::SWAP_HAS_DST.store(added_dst || (u32_at(&bytes, 0x38) & 2) != 0, SeqCst);
                     log(&format!("FG: vkCreateSwapchainKHR -> FidelityFX swap-chain {h:#x}"));
                     return 0;
                 }
@@ -2471,8 +2452,8 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         real_old = take_real_old(dev);
     }
     if let Some((d, sc)) = real_old {
-        let full = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000;
-        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        let full = u32_at(&bytes, 0) == 1000001000;
+        let old = u64_at(&bytes, 0x60);
         if full && old == 0 {
             bytes[0x60..0x68].copy_from_slice(&sc.to_le_bytes());
             ci_used = copy.as_ptr() as *const c_void;
@@ -2486,9 +2467,9 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     // "deferred destroy"), then destroyed
     let mut retire: Option<Deferred> = None;
     if let Some(d) = take_deferred() {
-        let full = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000;
-        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
-        let surface = u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap_or_default());
+        let full = u32_at(&bytes, 0) == 1000001000;
+        let old = u64_at(&bytes, 0x60);
+        let surface = u64_at(&bytes, 0x18);
         // oldSwapchain must belong to the same window (a new surface: the old one goes first)
         if full && old == 0 && d.dev == dev && !realsc::on_other_surface(d.sc, surface) {
             bytes[0x60..0x68].copy_from_slice(&d.sc.to_le_bytes());
@@ -2500,7 +2481,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
         }
     }
     // the swap-chain this create replaces (the game's or ours): never "discarded" below
-    let first_old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+    let first_old = u64_at(&bytes, 0x60);
     // Streamline may leave the output untouched when it fails: a stale value there (often the
     // game's current swap-chain) must never be taken for a new one
     let clear_out = || {
@@ -2526,7 +2507,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     let mut has_dst = r == 0;
     if r != 0 && added_dst {
         log(&format!("FG: vkCreateSwapchainKHR with TRANSFER_DST -> {r}; retrying with the game's usage flags"));
-        let u = u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap_or_default()) & !0x2;
+        let u = u32_at(&bytes, 0x38) & !0x2;
         bytes[0x38..0x3c].copy_from_slice(&u.to_le_bytes());
         // the failed create retired its oldSwapchain: it must not be named a second time
         bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
@@ -2580,7 +2561,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
             let _ = catch_unwind(|| realsc::destroy_orphans(&[], "the new swap-chain was unusable"));
             // the game's oldSwapchain is retired by the failed create (and may just have been
             // destroyed above): the retries go without it
-            if u32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()) == 1000001000 {
+            if u32_at(&bytes, 0) == 1000001000 {
                 bytes[0x60..0x68].copy_from_slice(&0u64.to_le_bytes());
                 ci_used = copy.as_ptr() as *const c_void;
             }
@@ -2593,9 +2574,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
                 }
                 break;
             }
-            if let Some(v) = gpu::Vk::get() {
-                gpu::vk!(v.wait_idle, fn(usize) -> i32, v.dev);
-            }
+            gpu::wait_idle();
             std::thread::sleep(std::time::Duration::from_millis(100 * attempt as u64));
             clear_out();
             before = realsc::create_counts();
@@ -2609,7 +2588,7 @@ unsafe extern "system" fn w_create_swapchain(dev: usize, ci: *const c_void, allo
     if r == 0 && !out.is_null() {
         // SAFETY: the output pointer Streamline just wrote.
         let h = unsafe { out.read_unaligned() };
-        let old = u64::from_le_bytes(bytes[0x60..0x68].try_into().unwrap_or_default());
+        let old = u64_at(&bytes, 0x60);
         dead_reused(h, named_old);
         reflex::new_swapchain();
         if let Ok(mut g) = LIVE_SC.lock() {
@@ -2638,7 +2617,7 @@ fn tag_hud(cmd: usize, hudless: hud::HudImg, ui_img: u64, ui_view: u64, w: u32, 
         return; // FidelityFX / XeFG take the hud-less image at present, Streamline is idle
     }
     uikeep::note_hud(hudless.view, hudless.layout, ui_view, w, h);
-    let ui_info = if ui_img == 0 { None } else { IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&ui_img).copied())) };
+    let ui_info = if ui_img == 0 { None } else { image_info(ui_img) };
     with_frame(|fr, s| {
         if s.dlssg_set.is_none() || !ensure_token(fr, s) {
             return;
@@ -2817,21 +2796,14 @@ fn fsr_stash(fr: &mut Frame, inp: &Inputs) {
         fr.evals_this_frame += 1;
         inp.reset |= camera_cut(fr, c);
     }
-    let depth_fmt = IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&inp.depth.img).map(|i| i.format))).unwrap_or(0);
+    let depth_fmt = image_info(inp.depth.img).map_or(0, |i| i.format);
     let (dl, ml) = (tracked_layout(0, inp.depth.img), tracked_layout(1, inp.mv.img));
     fsr::stash(inp, depth_fmt, dl, ml);
 }
 
 fn make_resource(slot: usize, t: &Tex, default_usage: u32) -> Resource {
-    if WATCH[slot].swap(t.img, Relaxed) != t.img {
-        LAYOUT[slot].store(u32::MAX, Relaxed);
-    }
-    let info = IMAGES.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&t.img).copied()));
-    let layout = match LAYOUT[slot].load(Relaxed) {
-        u32::MAX => 5, // SHADER_READ_ONLY_OPTIMAL until a barrier told us otherwise
-        l => l,
-    };
-    let (flags, usage, mips, layers, iw, ih, ifmt) = match info {
+    let layout = tracked_layout(slot, t.img);
+    let (flags, usage, mips, layers, iw, ih, ifmt) = match image_info(t.img) {
         Some(i) => (i.flags, i.usage, i.mips, i.layers, i.w, i.h, i.format),
         None => (0, default_usage, t.mips, t.layers, t.w, t.h, t.fmt),
     };

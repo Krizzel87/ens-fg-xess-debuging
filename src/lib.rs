@@ -90,6 +90,21 @@ fn safe_read(addr: usize, buf: &mut [u8]) -> bool {
     let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const c_void, buf.as_mut_ptr() as *mut c_void, buf.len(), &mut n) };
     ok != 0 && n == buf.len()
 }
+/// The little-endian numbers at offset `o` of a Vulkan struct read as bytes.
+pub(crate) fn u32_at(b: impl AsRef<[u8]>, o: usize) -> u32 {
+    u32::from_le_bytes(b.as_ref()[o..o + 4].try_into().unwrap_or_default())
+}
+pub(crate) fn u64_at(b: impl AsRef<[u8]>, o: usize) -> u64 {
+    u64::from_le_bytes(b.as_ref()[o..o + 8].try_into().unwrap_or_default())
+}
+/// Runs `f` with DEPTH raised so anything Streamline resolves through our exports meanwhile
+/// goes to the real loader.
+pub(crate) fn in_sl<R>(f: impl FnOnce() -> R) -> R {
+    DEPTH.with(|d| d.set(d.get() + 1));
+    let r = f();
+    DEPTH.with(|d| d.set(d.get() - 1));
+    r
+}
 fn safe_read_u64(addr: usize) -> Option<u64> {
     let mut b = [0u8; 8];
     safe_read(addr, &mut b).then(|| u64::from_le_bytes(b))
@@ -610,12 +625,7 @@ fn init_streamline(fg: &Path, cfg: &Cfg) -> Result<State, String> {
     // SAFETY: slInit has the documented signature; prefs and everything it points to
     // (paths, features, strings) outlive the call. SL copies what it keeps.
     let f: FnSlInit = unsafe { std::mem::transmute(sl_init) };
-    let r = DEPTH.with(|d| {
-        d.set(d.get() + 1);
-        let r = unsafe { f(&prefs, SL_SDK_VERSION) };
-        d.set(d.get() - 1);
-        r
-    });
+    let r = in_sl(|| unsafe { f(&prefs, SL_SDK_VERSION) });
     log(&format!("slInit -> {r} (0 = eOk), features={feats:?}"));
     if r != 0 {
         mfg::streamline_failed();
@@ -889,12 +899,9 @@ pub(crate) unsafe fn game_gipa(instance: usize, name: *const c_char) -> Pfn {
     if sl == 0 {
         return unsafe { b_gipa(instance, name) };
     }
-    let r = DEPTH.with(|d| {
-        d.set(d.get() + 1);
+    let r = in_sl(|| {
         // SAFETY: Streamline's exported vkGetInstanceProcAddr, Vulkan calling convention.
-        let r = unsafe { std::mem::transmute::<Pfn, FnGipa>(sl)(instance, name) };
-        d.set(d.get() - 1);
-        r
+        unsafe { std::mem::transmute::<Pfn, FnGipa>(sl)(instance, name) }
     });
     let _ = catch_unwind(|| note_resolution("gipa", name, r));
     let n = name_str(name);
@@ -1044,12 +1051,9 @@ pub fn sl_device_proc(device: usize, name: &CStr) -> Pfn {
     if sl == 0 || device == 0 {
         return 0;
     }
-    DEPTH.with(|d| {
-        d.set(d.get() + 1);
+    in_sl(|| {
         // SAFETY: Streamline's vkGetDeviceProcAddr with a valid device and NUL-terminated name.
-        let r = unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name.as_ptr()) };
-        d.set(d.get() - 1);
-        r
+        unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name.as_ptr()) }
     })
 }
 
@@ -1101,12 +1105,9 @@ pub(crate) unsafe fn game_gdpa(device: usize, name: *const c_char) -> Pfn {
     if sl == 0 || device == 0 {
         return unsafe { b_gdpa(device, name) };
     }
-    let r = DEPTH.with(|d| {
-        d.set(d.get() + 1);
+    let r = in_sl(|| {
         // SAFETY: Streamline's exported vkGetDeviceProcAddr.
-        let r = unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name) };
-        d.set(d.get() - 1);
-        r
+        unsafe { std::mem::transmute::<Pfn, FnGdpa>(sl)(device, name) }
     });
     let _ = catch_unwind(|| note_resolution("gdpa", name, r));
     let n = name_str(name);

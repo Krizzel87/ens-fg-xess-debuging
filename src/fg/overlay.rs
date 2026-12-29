@@ -192,7 +192,7 @@ fn make_buffer(d: &Dev) -> Option<u64> {
     }
     let mut req = [0u8; 0x18];
     in_sl(|| unsafe { std::mem::transmute::<usize, FReq>(d.buf_req)(d.dev, buf, req.as_mut_ptr()) });
-    let bits = u32::from_le_bytes(req[0x10..0x14].try_into().ok()?);
+    let bits = u32_at(&req, 0x10);
     let mt = mem_type(bits)?;
     let mut ai = [0u8; 0x20];
     ai[0..4].copy_from_slice(&5u32.to_le_bytes());

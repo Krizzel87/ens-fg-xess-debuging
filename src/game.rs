@@ -145,10 +145,10 @@ fn tex_of(handle_at: usize) -> Option<fg::Tex> {
     if t == 0 || !safe_read(t, &mut b) {
         return None;
     }
-    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
+    let u32_at = |o: usize| u32_at(&b, o);
     let u16_at = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap_or_default()) as u32;
-    let img = u64::from_le_bytes(b[0x30..0x38].try_into().unwrap_or_default());
-    let view = u64::from_le_bytes(b[0x38..0x40].try_into().unwrap_or_default());
+    let img = u64_at(&b, 0x30);
+    let view = u64_at(&b, 0x38);
     let tex = fg::Tex { img, view, fmt: b[0x21] as u32, w: u32_at(0x10), h: u32_at(0x14), mips: (b[0x24] as u32).max(1), layers: u16_at(0x1e).max(1) };
     (img != 0 && tex.w > 0 && tex.h > 0 && tex.w <= 16384 && tex.h <= 16384).then_some(tex)
 }
@@ -160,7 +160,7 @@ fn capture(u: usize, params: usize) {
         return;
     }
     let f = |o: usize| f32::from_le_bytes(p[o..o + 4].try_into().unwrap_or_default());
-    let u32_at = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap_or_default());
+    let u32_at = |o: usize| u32_at(&p, o);
     // Only the main view. Its upscaler output is the swap-chain size times the game's Render
     // Scale (below 100 % the game stretches it to the window in a later pass), so it is
     // recognised by the swap-chain's aspect ratio and a plausible size, not by an exact match.
