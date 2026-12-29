@@ -19,6 +19,8 @@ if (-not $NoBuild) {
 $x2 = "Stand: 120 Bilder vom Spiel, 237 ausgegeben, 119 mit Tiefe/Bewegung, 119 ohne HUD"
 $x4 = "Stand: 120 Bilder vom Spiel, 471 ausgegeben, 119 mit Tiefe/Bewegung, 119 ohne HUD"
 $x6 = "Stand: 120 Bilder vom Spiel, 705 ausgegeben, 119 mit Tiefe/Bewegung, 119 ohne HUD"
+# DLSS FG at 5x, 27 ms a frame: 230 game frames, about 900 generated images, the UI put right on every one
+$uiAll = "FG-UI: released \(2[23]\d game frames looked at, (8[5-9]\d|9[0-3]\d) generated images done, 0 skipped, 0 not recognised\)"
 # Lane: the cases of a lane run one after the other, the lanes side by side. All cases with FSR FG are in
 # lane 1: two processes with FidelityFX swap-chains at the same time can block each other.
 $cases = @(
@@ -39,6 +41,10 @@ $cases = @(
     @{ Name = "noxess"; Lane = 3; Frames = 300; Ini = "fg_backend=3", "xess=0"; Never = "Stand:", "XeFG: unlocker" }
     @{ Name = "limit"; Lane = 2; Frames = 650; Ini = "fg_backend=3", "fg_mode=2", "xefg_limit=120"; Want = $x2, "Stand: 600 .* 1(0\d|1\d|2[0-2])\.\d ausgegeben/s" }
     @{ Name = "hdr"; Lane = 3; Frames = 700; Ini = "fg_backend=1", "fg_mode=3"; Mode = "hdr", "rgba"; Want = , "FG: state rc=0 .*presented/frame=3" }
+    @{ Name = "paced"; Lane = 3; Frames = 260; Ini = "fg_backend=1", "fg_mode=5"; Mode = "hdr", "rgba"; Env = @{ FRAME_MS = "27" }
+        Want = "presented/frame=5", $uiAll; Never = , "flip metering" }
+    @{ Name = "metered"; Lane = 2; Frames = 260; Ini = "fg_backend=1", "fg_mode=5"; Mode = "hdr", "rgba"; Env = @{ FRAME_MS = "27"; ENS_METERING = "1" }
+        Want = "presented/frame=5", "flip metering", $uiAll }
     @{ Name = "xesshdr"; Lane = 3; Frames = 500; Ini = "fg_backend=3", "fg_mode=2"; Mode = "hdr", "rgba"; Want = , $x2 }
     @{ Name = "bridge"; Lane = 1; Exe = "present_test.exe"; Args = "10de 1 160 1 hdr,flip"; Ini = "fg_backend=3", "fg_mode=4", "xess_fg_unlocker=1", "fg_test_cycle=160"; Out = "all steps passed" }
 )
@@ -79,7 +85,7 @@ function Start-Case($c) {
     $i.UseShellExecute = $false
     $i.CreateNoWindow = $true
     $i.RedirectStandardOutput = $true
-    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP") { $i.EnvironmentVariables.Remove($k) }
+    foreach ($k in "RESIZE", "FLIP", "OLDFIRST", "WORKER", "SHOTS", "ENS_GIVE_UP", "FRAME_MS", "ENS_METERING") { $i.EnvironmentVariables.Remove($k) }
     if ($c.Env) { foreach ($k in $c.Env.Keys) { $i.EnvironmentVariables[$k] = $c.Env[$k] } }
     $c.Process = [System.Diagnostics.Process]::Start($i)
     $c.Text = $c.Process.StandardOutput.ReadToEndAsync()

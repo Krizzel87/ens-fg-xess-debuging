@@ -356,7 +356,30 @@ static R_QUEUE: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "system" fn r_present(queue: usize, info: *const c_void) -> i32 {
     uikeep::real_present(queue, info);
     // SAFETY: the real function (stored before the wrapper is handed out), the caller's arguments.
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(R_PRESENT.load(SeqCst))(queue, info) }
+    let r = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void) -> i32>(R_PRESENT.load(SeqCst))(queue, info) };
+    #[cfg(feature = "testhooks")]
+    test_metering(info);
+    r
+}
+/// Off-screen test: the driver meters flips only for a window that is really on the screen. With
+/// ENS_METERING set it seems to do so here too, and Streamline hands over a frame's images as one batch.
+#[cfg(feature = "testhooks")]
+fn test_metering(info: *const c_void) {
+    if std::env::var_os("ENS_METERING").is_none() {
+        return;
+    }
+    let mut next = safe_read_u64(info as usize + 8).unwrap_or(0) as usize;
+    for _ in 0..8 {
+        let mut b = [0u8; 0x18];
+        if next == 0 || !safe_read(next, &mut b) {
+            return;
+        }
+        if u32_at(&b, 0) == uikeep::ST_PRESENT_CONFIG {
+            // SAFETY: VkSetPresentConfigNV.presentConfigFeedback, which the driver has just written.
+            unsafe { ((next + 0x14) as *mut u32).write(0) };
+        }
+        next = u64_at(&b, 8) as usize;
+    }
 }
 unsafe extern "system" fn r_submit2(queue: usize, n: u32, infos: *const c_void, fence: u64) -> i32 {
     uikeep::on_submit(n, infos);

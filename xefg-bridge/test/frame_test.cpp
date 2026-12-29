@@ -363,6 +363,7 @@ int main(int c, char** v) {
   };
   paint();
   const int RESIZE = getenv("RESIZE") ? atoi(getenv("RESIZE")) : 0, FLIP = getenv("FLIP") ? atoi(getenv("FLIP")) : 0;
+  const int FRAME_MS = getenv("FRAME_MS") ? atoi(getenv("FRAME_MS")) : 0;  // the game's own pace
   VkResult last = VK_SUCCESS;
   static volatile bool stop = false;
   static volatile int cur = 0;
@@ -414,6 +415,12 @@ int main(int c, char** v) {
       rebuild(sz[k % 4][0], sz[k % 4][1]);
       last = VK_SUCCESS;
       if (rebuilt > 400) die("too many rebuilds", 0);
+    }
+    if (FRAME_MS) {
+      static ULONGLONG next = GetTickCount64();
+      next += FRAME_MS;
+      const ULONGLONG now = GetTickCount64();
+      if (next > now) Sleep((DWORD)(next - now)); else next = now;
     }
     MSG ms;
     while (PeekMessageW(&ms, 0, 0, 0, PM_REMOVE)) DispatchMessageW(&ms);

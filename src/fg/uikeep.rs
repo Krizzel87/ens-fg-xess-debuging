@@ -17,7 +17,12 @@
 //! Which game frame a generated image belongs to follows from Streamline's own semaphores: a value
 //! signalled inside the game's present call belongs to that frame, so does everything signalled by
 //! a thread after it waited for such a value. Streamline's present thread waits for the "generated"
-//! value right before it presents that image, and for none before a real frame. No match = the
+//! value right before it presents that image, and for none before a real frame. That is so when
+//! Streamline paces the images itself. When the graphics card does (flip metering: a window that
+//! has the screen to itself), one thread generates and presents all images of a frame, the real
+//! one last, and only the first has a wait. In both cases the first present of a frame says how
+//! many images it has (VkSetPresentConfigNV); that is what counts. If Streamline drops a late one,
+//! the real frame gets its own pixels once more, which changes nothing. No match = the
 //! image is shown as Streamline made it.
 use super::*;
 use gpu::{vk, Desc, Img, Pipe, Ring, Vk};
@@ -37,6 +42,8 @@ const PRESENT_SRC: u32 = 1_000_001_002;
 const GENERAL: u32 = 1;
 const ST_INDIRECT: u32 = 0x2;
 const A_INDIRECT: u32 = 0x1;
+/// VkSetPresentConfigNV: numFramesPerBatch @0x10, presentConfigFeedback @0x14
+pub const ST_PRESENT_CONFIG: u32 = 1_000_613_000;
 
 /// DLSS-G is generating (set once per frame by pre_present).
 static ON: AtomicBool = AtomicBool::new(false);
@@ -70,6 +77,10 @@ thread_local! {
     static CURRENT: Cell<u64> = const { Cell::new(0) };
     /// ... since its last present (0 = none)
     static FRESH: Cell<u64> = const { Cell::new(0) };
+    /// flip metering: generated images of the batch this thread still has to present
+    static BATCH: Cell<u32> = const { Cell::new(0) };
+    /// the game frame whose real image this thread presented last
+    static SHOWN: Cell<u64> = const { Cell::new(0) };
 }
 #[derive(Clone, Copy)]
 struct Tag {
@@ -109,6 +120,26 @@ fn follow(tags: &mut Tags, waits: &[(u64, u64)], signals: &[(u64, u64)]) {
             tags.put(*s, *v, frame);
         }
     }
+}
+
+/// The game frame a present of this thread shows a generated image of (0 = none: a real frame).
+/// `batch` = the images a metered batch that starts here has, the real one included.
+fn generated_of(batch: Option<u32>) -> u64 {
+    let fresh = FRESH.replace(0);
+    if let Some(n) = batch {
+        BATCH.set(n.clamp(1, 16) - 1);
+    }
+    if BATCH.get() > 0 {
+        BATCH.set(BATCH.get() - 1);
+        return CURRENT.get();
+    }
+    fresh
+}
+/// A present without a generated image: true = the second one of its game frame, so one of them
+/// was a generated image that was not recognised.
+fn second_real() -> bool {
+    let f = CURRENT.get();
+    f != 0 && SHOWN.replace(f) == f
 }
 
 fn sem_list(p: u64, n: u32) -> Vec<(u64, u64)> {
@@ -250,6 +281,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static MISSED: AtomicU64 = AtomicU64::new(0);
 
 fn make_gpu(v: &Vk, family: u32) -> Option<Gpu> {
     let (ci, si, sb) = (gpu::DT_COMBINED, gpu::DT_STORAGE_IMAGE, gpu::DT_STORAGE_BUFFER);
@@ -317,7 +349,7 @@ pub fn release() {
         if let Some(g) = g.as_mut().filter(|g| g.w != 0) {
             if g.drain(v) {
                 g.free_images(v);
-                log(&format!("FG-UI: released ({} game frames looked at, {} generated images done, {} skipped)", MARKED.load(Relaxed), DONE.load(Relaxed), SKIPPED.load(Relaxed)));
+                log(&format!("FG-UI: released ({} game frames looked at, {} generated images done, {} skipped, {} not recognised)", MARKED.load(Relaxed), DONE.load(Relaxed), SKIPPED.load(Relaxed), MISSED.load(Relaxed)));
             }
         }
     });
@@ -351,6 +383,22 @@ fn present_image(info: *const c_void) -> Option<(u64, u32)> {
     let p = |o: usize| u64_at(&b, o) as usize;
     let mut i = [0u8; 4];
     safe_read(p(0x30), &mut i).then_some((safe_read_u64(p(0x28))?, u32::from_le_bytes(i)))
+}
+
+/// The images of the metered batch that starts with this present, if one does.
+fn present_batch(info: *const c_void) -> Option<u32> {
+    let mut next = safe_read_u64(info as usize + 8)? as usize;
+    for _ in 0..8 {
+        let mut b = [0u8; 0x18];
+        if next == 0 || !safe_read(next, &mut b) {
+            break;
+        }
+        if u32_at(&b, 0) == ST_PRESENT_CONFIG {
+            return Some(u32_at(&b, 0x10));
+        }
+        next = u64_at(&b, 8) as usize;
+    }
+    None
 }
 
 // ------------------------------------------------------------------ the game's present
@@ -511,8 +559,27 @@ fn keep(queue: usize, info: *const c_void, n: u64) -> Option<()> {
 // ------------------------------------------------------------------ Streamline's presents
 /// realsc.rs: a real present is about to reach the driver.
 pub fn real_present(queue: usize, info: *const c_void) {
-    let frame = FRESH.replace(0);
-    if frame == 0 || IN_PRESENT.get() != 0 || !ON.load(Relaxed) || DISABLED.load(Relaxed) {
+    if IN_PRESENT.get() != 0 || !ON.load(Relaxed) || DISABLED.load(Relaxed) {
+        FRESH.set(0);
+        BATCH.set(0);
+        return;
+    }
+    let waited = FRESH.get() != 0;
+    let batch = present_batch(info);
+    let frame = generated_of(batch);
+    if frame != 0 && batch.is_none() {
+        static METERED: AtomicU32 = AtomicU32::new(0);
+        if waited {
+            METERED.fetch_and(1 << 31, Relaxed); // not one after the other: told or not stays
+        } else if METERED.fetch_add(1, Relaxed) == 30 {
+            METERED.store(1 << 31, Relaxed);
+            log("FG-UI: the graphics card paces the images (flip metering), they come in batches");
+        }
+    }
+    if frame == 0 {
+        if second_real() && MISSED.fetch_add(1, Relaxed) == 100 {
+            log("FG-UI: 100 images were shown whose game frame is not known: they keep the UI as DLSS makes it");
+        }
         return;
     }
     if catch_unwind(AssertUnwindSafe(|| put(queue, info, frame))).is_err() {
@@ -646,11 +713,43 @@ mod tests {
                 }
                 follow(&mut tags, &[(0x63, 7)], &[(0x64, 7)]);
                 follow(&mut tags, &[], &[(shown, k + i)]);
-                assert_eq!(FRESH.replace(0), want);
+                assert_eq!(generated_of(None), want);
             }
         }
         // unknown values: not a generated image we know
         follow(&mut tags, &[(generated, 5)], &[]);
-        assert_eq!(FRESH.replace(0), 0);
+        assert_eq!(generated_of(None), 0);
+    }
+
+    /// The same at 5x with flip metering: one thread generates and presents, one wait for the lot.
+    #[test]
+    fn metered_batches_find_their_frame() {
+        let mut tags = Tags { t: [Tag { sem: 0, value: 0, frame: 0 }; 64], next: 0 };
+        let (game, generated) = (0x62, 0x2a);
+        for f in 1..200u64 {
+            let k = f * 6;
+            IN_PRESENT.set(f);
+            follow(&mut tags, &[], &[(game, f)]);
+            IN_PRESENT.set(0);
+            // the thread that generates and presents
+            CURRENT.set(f - 1);
+            FRESH.set(0);
+            follow(&mut tags, &[(game, f)], &[]);
+            for i in 0..5 {
+                if i < 4 {
+                    follow(&mut tags, &[], &[(generated, k + i)]);
+                }
+                follow(&mut tags, &[(0x63, 7)], &[(0x64, 7)]);
+                assert_eq!(generated_of((i == 0).then_some(5)), if i < 4 { f } else { 0 });
+            }
+            assert!(!second_real());
+        }
+        assert!(second_real());
+        // a batch that was cut short does not run into the next frame's real image
+        CURRENT.set(300);
+        assert_eq!(generated_of(Some(4)), 300);
+        CURRENT.set(301);
+        assert_eq!(generated_of(Some(2)), 301);
+        assert_eq!(generated_of(None), 0);
     }
 }
