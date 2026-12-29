@@ -4,18 +4,19 @@ Each release on GitHub uses the sections below as its release notes: the one of 
 version plus every version committed since the previous release tag
 (`.github/workflows/build.yml`). Add a section before tagging a release.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-29
 
 ### Added
 - Intel XeSS Frame Generation as a third choice in Settings > Graphics > Frame Generation. It can be
   switched to and from DLSS FG and FSR FG at any time, without a restart. 2x on NVIDIA and AMD, 2x - 4x
-  on Intel Arc. Its frame limit has a menu row of its own. By Krizzel87.
+  on Intel Arc. It uses Intel's XeLL for low latency, with a menu row "XeLL Frame Limit" of its own.
+  Thanks to Krizzel87, who wrote it.
 - Experimental: "XeSS FG Unlocker" switch, only shown with XeSS FG selected on a GeForce RTX card: XeSS
   FG 3x - 6x. Off by default. It uses MFG-Unlocker 1.8.1 by dashdogy, which is included. If a mode does
   not work, XeSS FG goes back to 2x.
 
 ### Fixed
-- DLSS FG: lists in the settings left traces when scrolling.
+- DLSS FG: lists in the settings left traces when scrolling, at every multiplier.
 - FSR FG: the game could crash when the window size changed.
 - FSR FG: the game could freeze when its window was dragged to another screen.
 - FSR FG: the game could freeze while another program with FSR frame generation was running.

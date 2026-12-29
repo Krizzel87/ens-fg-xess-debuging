@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(ensxefg_bridge LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "Nur Windows x64")
+  message(FATAL_ERROR "Windows x64 only")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -10,13 +10,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # The C++ runtime goes into the DLL: players need no Visual C++ redistributable
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# Nur die Header: NICHT gegen vulkan-1.lib linken. Im Spielordner ist
-# vulkan-1.dll der ens-fg-Proxy; alle Vulkan-Funktionen kommen vom Aufrufer.
+# The headers only: do NOT link against vulkan-1.lib. In the game folder
+# vulkan-1.dll is the ens-fg proxy; the caller passes in all Vulkan functions.
 include(FetchContent)
 FetchContent_Declare(vulkan_headers
   URL https://github.com/KhronosGroup/Vulkan-Headers/archive/b32b336a4e540ca06c830c48deee337b6f5bca20.tar.gz)
 FetchContent_MakeAvailable(vulkan_headers)
-# XeSS SDK: Header zum Bauen, DLLs fuer das Testpaket
+# XeSS SDK: headers for the build, DLLs for the test programs
 FetchContent_Declare(xess
   URL https://github.com/intel/xess/archive/de0fb9c1c510661c571164e1418ceca8101dab69.tar.gz)
 FetchContent_MakeAvailable(xess)

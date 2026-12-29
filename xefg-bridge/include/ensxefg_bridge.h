@@ -1,4 +1,4 @@
-// C-ABI, damit ens-fg (Rust) die Bruecke per FFI nutzen kann.
+// C ABI, so that ens-fg (Rust) can use the bridge through FFI.
 #pragma once
 #include <stdint.h>
 #include <vulkan/vulkan.h>
@@ -16,29 +16,29 @@ extern "C" {
 typedef struct EnsxBridge EnsxBridge;
 
 typedef struct EnsxImage {
-    VkImage        image;      // Vulkan-Sicht
+    VkImage        image;      // as Vulkan sees it
     VkDeviceMemory memory;
-    void*          d3d12;      // ID3D12Resource*, gleicher Speicher
+    void*          d3d12;      // ID3D12Resource*, the same memory
 } EnsxImage;
 
 typedef struct EnsxFence {
-    VkSemaphore semaphore;     // Timeline-Semaphore
+    VkSemaphore semaphore;     // timeline semaphore
     void*       d3d12;         // ID3D12Fence*
 } EnsxFence;
 
-// Das VkDevice muss mit VK_KHR_external_memory_win32,
-// VK_KHR_external_semaphore_win32 und dem Feature timelineSemaphore erzeugt sein.
-// Alle Funktionen liefern 0 bei Erfolg, sonst einen negativen Fehlercode;
-// ensx_last_error() beschreibt ihn.
+// The VkDevice must have been created with VK_KHR_external_memory_win32,
+// VK_KHR_external_semaphore_win32 and the feature timelineSemaphore.
+// All functions return 0 on success, else a negative error code;
+// ensx_last_error() describes it.
 ENSXEFG_API int  ensx_create(VkInstance, VkPhysicalDevice, VkDevice,
                              PFN_vkGetInstanceProcAddr, EnsxBridge** out);
 ENSXEFG_API void ensx_destroy(EnsxBridge*);
 
-// Unterstuetzt: RGBA8, BGRA8, RGB10A2 (HDR10), RGBA16F, RG16F, R32F.
-// Tiefe als R32F anlegen und im Spiel per Compute-Shader hineinschreiben.
+// Supported: RGBA8, BGRA8, RGB10A2 (HDR10), RGBA16F, RG16F, R32F.
+// Depth: make it R32F and write into it with a compute shader in the game.
 ENSXEFG_API int  ensx_create_image(EnsxBridge*, uint32_t width, uint32_t height,
                                    VkFormat, EnsxImage* out);
-// Vorher muss die GPU mit dem Bild fertig sein (auf beiden APIs).
+// The GPU has to be done with the image first (on both APIs).
 ENSXEFG_API void ensx_destroy_image(EnsxBridge*, EnsxImage*);
 
 ENSXEFG_API int  ensx_create_fence(EnsxBridge*, EnsxFence* out);
@@ -48,8 +48,8 @@ ENSXEFG_API void* ensx_d3d12_device(EnsxBridge*);  // ID3D12Device*
 ENSXEFG_API void* ensx_d3d12_queue(EnsxBridge*);   // ID3D12CommandQueue*
 ENSXEFG_API const char* ensx_last_error(void);
 
-// Stufe 2: Ausgabe ueber D3D12 (swapchain.cpp).
-/* Was XeFG zu einem Bild braucht; fuellt ens-fg beim Present. */
+// Stage 2: output through D3D12 (swapchain.cpp).
+/* What XeFG needs for a frame; filled by ens-fg at present. */
 typedef struct EnsxFrame {
     VkImage depth;
     VkImage motion;
@@ -57,21 +57,21 @@ typedef struct EnsxFrame {
     VkFormat motionFormat;
     VkImageLayout depthLayout;
     VkImageLayout motionLayout;
-    uint32_t depthWidth, depthHeight;     /* Groesse der Texturen */
+    uint32_t depthWidth, depthHeight;     /* size of the textures */
     uint32_t motionWidth, motionHeight;
-    uint32_t renderWidth, renderHeight;   /* gueltiger Bereich */
-    float jitterX, jitterY;               /* Pixel, [-0.5, 0.5] */
-    float motionScaleX, motionScaleY;     /* gespeicherter Wert -> Pixel */
-    uint32_t reset;                       /* Kamerasprung: nicht interpolieren */
-    float view[16];                       /* zeilenweise, Zeilenvektoren, ohne Jitter */
-    float proj[16];                       /* Tiefe umgekehrt */
-    VkImage hudless;                      /* Bild ohne HUD in Format/Groesse der Swapchain, oder 0 */
+    uint32_t renderWidth, renderHeight;   /* the part in use */
+    float jitterX, jitterY;               /* pixels, [-0.5, 0.5] */
+    float motionScaleX, motionScaleY;     /* stored value -> pixels */
+    uint32_t reset;                       /* camera cut: do not interpolate */
+    float view[16];                       /* row-major, row vectors, without jitter */
+    float proj[16];                       /* reversed depth */
+    VkImage hudless;                      /* image without the HUD, format and size of the swap-chain, or 0 */
     VkFormat hudlessFormat;
     VkImageLayout hudlessLayout;
-    uint32_t interpolated;                /* im Menue gewaehlte Zwischenbilder, 0 = unveraendert */
+    uint32_t interpolated;                /* generated images chosen in the menu, 0 = unchanged */
 } EnsxFrame;
 
-/* 1 = out ist gefuellt, 0 = fuer dieses Bild gibt es keine Daten (Menue, Laden).
+/* 1 = out is filled, 0 = there is no data for this frame (menu, loading).
    `queue` = the one the game presents on. */
 typedef int (*EnsxFrameFn)(VkQueue queue, uint32_t swapWidth, uint32_t swapHeight, EnsxFrame* out);
 
@@ -84,8 +84,8 @@ typedef struct EnsxInit {
     PFN_vkGetInstanceProcAddr gipa;
     void (*log)(const char* line);
     VkQueue                   acquireQueue;  // the mod's own; 0 = there is none, the game's is shared
-    EnsxFrameFn frame;                /* NULL = keine Frame Generation */
-    /* Neue Swapchain mit den Bildern, die das Spiel bekommt. */
+    EnsxFrameFn frame;                /* NULL = no frame generation */
+    /* A new swap-chain, with the images the game gets. */
     void (*swapchain)(uint32_t width, uint32_t height, VkFormat, VkColorSpaceKHR,
                       const uint64_t* images, uint32_t count);
     /* XeSS FG on demand. Each new swap-chain: 0 = a normal Vulkan one, else through XeSS FG, with
@@ -101,19 +101,19 @@ typedef struct EnsxInit {
 } EnsxInit;
 
 ENSXEFG_API void  ensx_present_init(const EnsxInit*);
-// Fuer die Vulkan-Funktionen der Swapchain: liefert den Ersatz und merkt sich `next`.
+// For the Vulkan functions of the swap-chain: returns the replacement and remembers `next`.
 ENSXEFG_API void* ensx_hook(const char* name, void* next);
 // 0 = the window is fed by Vulkan, 2 = by D3D12 with XeSS FG, -1 = by Vulkan and XeSS FG is not
 // possible (it failed in this session, or the swap-chain has a format it cannot do).
 ENSXEFG_API int   ensx_state(void);
-// Hoechste Zahl Zwischenbilder je Bild, die die GPU kann (0 = noch unbekannt).
+// The most generated images per frame the GPU can do (0 = not known yet).
 ENSXEFG_API int   ensx_max_interpolated(void);
 // Images the last present put on the screen: 1 = the rendered one only, 2 = with one generated, ...
 ENSXEFG_API int   ensx_last_shown(void);
 // How long the game's last vkQueuePresentKHR took in microseconds, everything included; *waited =
 // how much of that XeLL held the game back.
 ENSXEFG_API uint32_t ensx_last_present_us(uint32_t* waited);
-// XeLL-Limit in ausgegebenen Bildern je Sekunde (0 = keins, sonst 20 bis 1000); jederzeit aenderbar.
+// XeLL limit in shown images per second (0 = none, else 20 to 1000); may change at any time.
 ENSXEFG_API void  ensx_set_limit(uint32_t fps);
 // MFGUnlocker.dll (HMODULE), loaded and ready: more than one generated image per frame on GeForce RTX.
 // It is started when the next XeSS FG swap-chain is made; any thread. NULL: taken back, if it was not

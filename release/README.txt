@@ -26,10 +26,10 @@ Requirements
       AMD:         2x
   * DLSS Preset: an NVIDIA RTX card with DLSS or DLAA selected in the game.
 
-Tested on: GeForce RTX 5080; the unlocker on an RTX 3060 Ti at 2x - 6x. RTX 20
-and RTX 40 are untested. AMD and Intel graphics cards are untested; on them the mod either
-offers FSR FG or, if anything it needs does not start, turns itself off and the game runs
-normally.
+Tested on: GeForce RTX 5080 (DLSS FG, FSR FG, XeSS FG); the DLSS FG Unlocker on an
+RTX 3060 Ti at 2x - 6x; XeSS FG by its author on an Intel Arc 140V. RTX 20, RTX 40 and
+AMD cards are untested. If anything the mod needs does not start, it turns itself off and
+the game runs normally.
 
 
 Install
@@ -92,7 +92,7 @@ Settings > Graphics:
     Changes apply immediately.
 
 Hotkeys (only while the game window is in front):
-  F10  frame generation on / off (back to the last DLSS FG / FSR FG choice)
+  F10  frame generation on / off (back to the last choice)
   F9   FPS overlay on / off ("60/240" = 60 frames rendered, 240 shown per second)
 Change them in Mods\EnshroudedFrameGen\ens-fg.ini (fg_hotkey, overlay_hotkey; hex
 virtual-key codes, e.g. 79 = F10). With Shift, Ctrl or Alt held they do nothing.
@@ -105,7 +105,7 @@ or once DLSS FG or FSR FG was used; the FPS limit applies). On game versions wit
 switches Reflex on by itself.
 fg_reflex=0 in ens-fg.ini keeps the mod away from Reflex.
 
-HUD: the HUD stays sharp in generated frames (DLSS FG and FSR FG), with HDR on and with
+HUD: the HUD stays sharp in generated frames, with HDR on and with
 HDR off. You can switch HDR in the game's settings at any time. If another mod's on-screen
 UI flickers with frame generation on, try fg_hud_tags=0 in ens-fg.ini.
 
@@ -206,11 +206,14 @@ Troubleshooting
 
 Credits / licenses
 ------------------
+XeSS FG was written by Krizzel87 (ensxefg_bridge.dll). Thanks to Miuzarte for the
+integration of MFG-Unlocker and the RTX 30 testing, and to itasli for a crash fix.
+
 This mod uses NVIDIA DLSS (Super Resolution and Frame Generation), NVIDIA Streamline,
-Intel XeSS Frame Generation (through ensxefg_bridge.dll by Krizzel87),
-AMD FidelityFX Frame Generation, and the optional MFG-Unlocker v1.8.1. The NVIDIA and
-AMD files in Mods\EnshroudedFrameGen are unmodified, signed releases (Streamline SDK
-2.14.16, DLSS SDK 310.9.16, FidelityFX SDK 2.4.0), and so are libxess_fg.dll and libxell.dll from Intel. MFGUnlocker.dll is a derivative of
+AMD FidelityFX Frame Generation, Intel XeSS Frame Generation, and the optional
+MFG-Unlocker v1.8.1. The NVIDIA, AMD and Intel files in Mods\EnshroudedFrameGen are
+unmodified, signed releases (Streamline SDK 2.14.16, DLSS SDK 310.9.16, FidelityFX SDK
+2.4.0, libxess_fg 1.3.1, libxell 1.3.2). MFGUnlocker.dll is a derivative of
 the official v1.8.1 release with its optional overlay disabled by one three-byte patch.
 It is not Authenticode-signed; the official release zip/DLL and the integration copy are
 pinned by SHA-256 in the build and checked again at startup before the DLL is loaded. Its
@@ -223,3 +226,4 @@ https://github.com/dashdogy/MFG-Unlocker.
 This mod is not affiliated with, sponsored or endorsed by Keen Games, NVIDIA, AMD or Intel.
 NVIDIA, GeForce RTX, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation.
 AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc.
+Intel, Arc and XeSS are trademarks of Intel Corporation.

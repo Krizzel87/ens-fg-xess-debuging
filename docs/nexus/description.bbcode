@@ -1,17 +1,19 @@
 [size=5][b]EnshroudedFrameGen[/b][/size]
-[b]Frame Generation (DLSS FG 2x–6x / AMD FSR FG 2x), DLSS preset selection and an FPS overlay, built right into the game's graphics menu.[/b]
+[b]Frame Generation (DLSS FG 2x–6x / AMD FSR FG 2x / Intel XeSS FG 2x–6x), DLSS preset selection and an FPS overlay, built right into the game's graphics menu.[/b]
 
 [line]
 [size=4][b]Features[/b][/size]
 [list]
-[*][b]Frame Generation[/b] row in Settings > Graphics: [b]Off / DLSS FG / FSR FG[/b]. Only what your graphics card supports is listed.[/*]
+[*][b]Frame Generation[/b] row in Settings > Graphics: [b]Off / DLSS FG / FSR FG / XeSS FG[/b]. Switch between them at any time, no restart needed. Only what your graphics card supports is listed.[/*]
 [*][b]DLSS FG[/b] (NVIDIA RTX 40 and newer): 2x, plus 3x / 4x / 5x / 6x on RTX 50, chosen in a "Frame Generation Mode" row.[/*]
 [*][b]DLSS FG Unlocker (Experimental)[/b]: DLSS FG 2x–6x on RTX 20 / 30 and 3x–6x on RTX 40. Off by default, no restart needed.[/*]
 [*][b]FSR FG[/b] (AMD FidelityFX Frame Generation, 2x): runs on GPUs without DLSS FG too.[/*]
+[*][b]XeSS FG[/b] (Intel XeSS Frame Generation): 2x on NVIDIA and AMD cards, 2x–4x on Intel Arc.[/*]
+[*][b]XeSS FG Unlocker (Experimental)[/b]: XeSS FG 3x–6x on GeForce RTX cards. Off by default, no restart needed.[/*]
 [*][b]DLSS Preset[/b]: Auto / M / L / K / J (NVIDIA's DLSS 4.5 presets), applied instantly without a restart.[/*]
 [*][b]FPS overlay[/b] (F9): "game fps / shown fps".[/*]
 [*]HUD stays sharp in generated frames.[/*]
-[*]NVIDIA Reflex low-latency mode is switched on automatically while frame generation runs.[/*]
+[*]Low latency is switched on automatically while frame generation runs: NVIDIA Reflex, or Intel XeLL with XeSS FG.[/*]
 [*]Works with whichever anti-aliasing / upscaler you pick in the game.[/*]
 [*][b]Works with Kiln[/b]: install it through the Kiln launcher, or next to Kiln by hand.[/*]
 [/list]
@@ -21,8 +23,9 @@
 [*]Windows 10 / 11.[/*]
 [*][b]DLSS FG:[/b] GeForce RTX 40 series or newer (3x–6x: RTX 50 series), recent NVIDIA driver. With the experimental unlocker also RTX 20 / 30, and 3x–6x on RTX 40.[/*]
 [*][b]FSR FG:[/b] a graphics card with a Vulkan driver.[/*]
+[*][b]XeSS FG:[/b] a graphics card with Direct3D 12. 3x–4x: Intel Arc. 3x–6x: a GeForce RTX card with the experimental unlocker.[/*]
 [*][b]DLSS Preset:[/b] any GeForce RTX card with DLSS or DLAA selected in the game.[/*]
-[/list][b]Tested on a GeForce RTX 5080, and the unlocker on an RTX 3060 Ti (2x–6x).[/b] RTX 20 and RTX 40 are [b]untested[/b]. AMD and Intel cards are [b]untested[/b]. If something the mod needs does not start on your system, it turns itself off and the game runs normally. Reports (with ens-fg.log) are very welcome.
+[/list][b]Tested on a GeForce RTX 5080, the DLSS FG Unlocker on an RTX 3060 Ti (2x–6x), and XeSS FG by its author on an Intel Arc 140V.[/b] RTX 20, RTX 40 and AMD cards are [b]untested[/b]. If something the mod needs does not start on your system, it turns itself off and the game runs normally. Reports (with ens-fg.log) are very welcome.
 
 [line]
 [size=4][b]Installation[/b][/size]
@@ -54,10 +57,12 @@ Kiln's own "DLSS preset" setting overrides this mod's DLSS Preset row: leave one
 [line]
 [size=4][b]How to use[/b][/size]
 [list]
-[*][b]Frame Generation[/b] (directly above Anti-Aliasing): Off / DLSS FG / FSR FG. Switching takes a moment; the screen may flash once.[/*]
-[*][b]Frame Generation Mode[/b] (only with DLSS FG): 2x – 6x.[/*]
+[*][b]Frame Generation[/b] (directly above Anti-Aliasing): Off / DLSS FG / FSR FG / XeSS FG. Switching takes a moment; the screen may flash once.[/*]
+[*][b]Frame Generation Mode[/b] (with DLSS FG or XeSS FG): 2x – 6x, only what your card supports.[/*]
 [*][b]DLSS FG Unlocker (Experimental)[/b] (only shown on RTX 20 / 30 / 40): set it to On and the extra DLSS FG options appear. Start with 2x, higher modes cost more on older cards. If a mode above 2x does not work, the mod goes back to 2x. Do not install MFG-Unlocker yourself as well, it is included.[/*]
-[*][b]VSync:[/b] DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected VSync is switched off and greyed out. It comes back when you leave DLSS FG. FSR FG keeps your VSync setting.[/*]
+[*][b]XeSS FG Unlocker (Experimental)[/b] (shown with XeSS FG on GeForce RTX): set it to On and 3x – 6x appear after a few seconds. If a mode does not work, XeSS FG goes back to 2x.[/*]
+[*][b]XeLL Frame Limit[/b] (shown with XeSS FG): the frame limit for XeSS FG. With the XeSS FG Unlocker on, use it instead of RivaTuner (RTSS), whose limit does not count the generated frames then.[/*]
+[*][b]VSync:[/b] DLSS FG on Vulkan does not support VSync, so while DLSS FG is selected VSync is switched off and greyed out. It comes back when you leave DLSS FG. FSR FG and XeSS FG keep your VSync setting.[/*]
 [*][b]DLSS Preset[/b] (below the DLSS quality row, or below Anti-Aliasing with DLAA):
 [list]
 [*][b]Auto[/b] (recommended): RTX 40 and newer: M (L at Ultra Performance). RTX 20 / 30: K.[/*]
@@ -94,11 +99,12 @@ Steam's "Verify integrity of game files" may remove vulkan-1.dll: just extract i
 [line]
 [size=4][b]Source code[/b][/size]
 Open source (MIT): [url=https://github.com/david-dorner/ens-fg]github.com/david-dorner/ens-fg[/url]
-Every release zip is built by GitHub Actions straight from that source. The NVIDIA and AMD DLLs are downloaded from the official NVIDIA / AMD GitHub releases and checked against pinned SHA-256 hashes.
+Every release zip is built by GitHub Actions straight from that source. The NVIDIA, AMD and Intel DLLs are downloaded from the official NVIDIA / AMD / Intel GitHub releases and checked against pinned SHA-256 hashes.
 
 [line]
 [size=4][b]Credits / licenses[/b][/size]
-This mod ships unmodified, signed NVIDIA Streamline 2.14.16, NVIDIA DLSS 310.9.16 and AMD FidelityFX SDK 2.4.0 runtime files under their respective licenses (included in the zip, in the licenses folder).
-The DLSS FG Unlocker uses [url=https://github.com/dashdogy/MFG-Unlocker]MFG-Unlocker[/url] 1.8.1 by dashdogy (MIT), with its own overlay switched off. Thanks to Miuzarte for the integration and the RTX 30 testing.
+This mod ships unmodified, signed NVIDIA Streamline 2.14.16, NVIDIA DLSS 310.9.16, AMD FidelityFX SDK 2.4.0 and Intel XeSS (XeSS FG 1.3.1, XeLL 1.3.2) runtime files under their respective licenses (included in the zip, in the licenses folder).
+[b]XeSS FG was written by [url=https://github.com/Krizzel87]Krizzel87[/url].[/b] Thank you!
+The DLSS FG Unlocker and the XeSS FG Unlocker use [url=https://github.com/dashdogy/MFG-Unlocker]MFG-Unlocker[/url] 1.8.1 by dashdogy (MIT), with its own overlay switched off. Thanks to Miuzarte for the integration and the RTX 30 testing, and to itasli for finding and fixing a start-up crash.
 
-Not affiliated with, sponsored or endorsed by Keen Games, NVIDIA, AMD or the Kiln project. NVIDIA, GeForce RTX, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation. AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc.
+Not affiliated with, sponsored or endorsed by Keen Games, NVIDIA, AMD, Intel or the Kiln project. NVIDIA, GeForce RTX, DLSS, Reflex and Streamline are trademarks of NVIDIA Corporation. AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc. Intel, Arc and XeSS are trademarks of Intel Corporation.

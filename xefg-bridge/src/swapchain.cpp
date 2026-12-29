@@ -1,6 +1,6 @@
-// Stufe 2: "virtuelle Swapchain". Das Spiel rendert in eigene VkImages; beim Present wird das
-// Bild in eine geteilte Textur kopiert und von D3D12 ueber eine DXGI-Swapchain ins Spielfenster
-// ausgegeben, mit Intel XeSS Frame Generation (xefg.cpp), wenn moeglich.
+// Stage 2: a "virtual swap-chain". The game renders into VkImages of ours; at present the image
+// is copied into a shared texture, and D3D12 shows it in the game's window through a DXGI
+// swap-chain, with Intel XeSS Frame Generation (xefg.cpp) if possible.
 //
 // The DXGI swap-chain lives in a child window of its own that covers the game's window. The game's
 // window never has one, and its last Vulkan swap-chain stays alive below, to be handed over as
@@ -49,13 +49,13 @@ struct Vk {
 #undef DECLARE
 };
 
-// Die DXGI-Swapchain bleibt bestehen, wenn das Spiel seine Swapchain neu erzeugt.
+// The DXGI swap-chain stays when the game makes its swap-chain anew.
 struct Presenter {
     HWND hwnd{};   // the game's window
     HWND child{};  // ours, over its whole client area: the DXGI swap-chain is on this one
-    std::shared_ptr<ensx::Xefg> fg;  // vor chain: wird nach ihr zerstoert
+    std::shared_ptr<ensx::Xefg> fg;  // before chain: destroyed after it
     ComPtr<IDXGISwapChain3> chain;
-    ComPtr<ID3D12Fence> done;  // D3D12 ist mit einem Bild fertig
+    ComPtr<ID3D12Fence> done;  // D3D12 is done with a frame
     HANDLE event{};
     uint64_t doneValue{};
     UINT flags{};
@@ -75,12 +75,12 @@ struct Slot {
     VkCommandBuffer cmd{};
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
-    uint64_t done{};  // Wert von Presenter::done, ab dem der Platz wieder frei ist
-    // Tiefe und Bewegung fuer XeFG
+    uint64_t done{};  // value of Presenter::done from which on the slot is free again
+    // depth and motion for XeFG
     EnsxImage depth{}, motion{};
-    EnsxImage hud{};          // Spielbild ohne HUD (Format und Groesse der Ausgabe)
+    EnsxImage hud{};          // the game's image without the HUD (format and size of the output)
     uint32_t hudW{}, hudH{};
-    VkBuffer depthBuffer{};  // Zwischenstation: D32 laesst sich nicht direkt in R32 kopieren
+    VkBuffer depthBuffer{};  // in between: D32 cannot be copied to R32 directly
     VkDeviceMemory depthMemory{};
     uint32_t depthW{}, depthH{}, motionW{}, motionH{};
 };
@@ -105,7 +105,7 @@ struct State {
     bool ready{};
     Vk vk;
     EnsxBridge* bridge{};
-    EnsxFence toD3d{};  // Vulkan signalisiert, D3D12 wartet
+    EnsxFence toD3d{};  // Vulkan signals, D3D12 waits
     uint64_t toD3dValue{};
     std::unique_ptr<Presenter> presenter;
     std::map<uint64_t, std::unique_ptr<Swap>> swaps;
@@ -118,13 +118,13 @@ struct State {
     bool fgFailed{};   // XeFG does not work: Vulkan for the rest of the session
     uint32_t interpolated{1};  // for the next output: generated images per frame
     bool hangs{};      // D3D12 did not finish its work: what it uses is never freed
-    int fgErrors{};    // fehlgeschlagene Presents mit XeFG in Folge
+    int fgErrors{};    // failed Presents with XeFG in a row
     uint64_t dataRetryAt{};  // no memory for depth / motion: not tried again before this frame
     int rebuilds{};    // outputs given up because XeSS FG broke down
     uint32_t mostImages{UINT32_MAX};  // 1 after XeSS FG broke down twice: 2x may still work
 };
 
-// fuer ensx_state: ohne Sperre lesbar (ens-fg fragt auch aus dem frame-Aufruf heraus)
+// for ensx_state: readable without the lock (ens-fg also asks from inside the frame call)
 std::atomic<int> g_state{0};  // 0 Vulkan, 2 D3D12 with XeFG, -1 Vulkan and XeFG not possible
 std::atomic<int> g_maxInterpolated{0};
 std::atomic<int> g_shown{1};  // for ensx_last_shown
@@ -137,10 +137,10 @@ void set_current(std::shared_ptr<ensx::Xefg> fg) {
     std::lock_guard<std::mutex> l(g_currentMx);
     g_current.swap(fg);
 }
-std::atomic<uint32_t> g_limit{0};  // gewuenschtes Bildraten-Limit (ensx_set_limit)
+std::atomic<uint32_t> g_limit{0};  // the frame limit asked for (ensx_set_limit)
 
 State& S() {
-    static State* s = new State;  // nie zerstoert: kein Aufraeumen beim Prozessende
+    static State* s = new State;  // never destroyed: no clean-up when the process ends
     return *s;
 }
 
@@ -172,7 +172,7 @@ bool wait_done(Presenter& p, uint64_t value, DWORD ms) {
     if (p.done->GetCompletedValue() >= value) return true;
     if (FAILED(p.done->SetEventOnCompletion(value, p.event))) return false;
     const ULONGLONG start = GetTickCount64();
-    while (p.done->GetCompletedValue() < value) {  // das Event kann von frueher noch gesetzt sein
+    while (p.done->GetCompletedValue() < value) {  // the event may still be set from before
         const ULONGLONG spent = GetTickCount64() - start;
         if (spent >= ms) return false;
         WaitForSingleObject(p.event, static_cast<DWORD>(ms - spent));
@@ -267,7 +267,7 @@ VkResult present_failed() {
     State& s = S();
     const HRESULT reason = static_cast<ID3D12Device*>(ensx_d3d12_device(s.bridge))->GetDeviceRemovedReason();
     if (FAILED(reason)) {
-        logf("D3D12-Geraet verloren 0x%08lx", static_cast<unsigned long>(reason));
+        logf("D3D12 device lost 0x%08lx", static_cast<unsigned long>(reason));
         return VK_ERROR_DEVICE_LOST;
     }
     if (s.presenter && s.presenter->fg && !s.fgFailed && ++s.fgErrors >= 3) {
@@ -360,16 +360,16 @@ bool setup() {
     if (!s.vk.vkGetDeviceProcAddr || !s.vk.vkGetPhysicalDeviceMemoryProperties) return false;
 #define LOAD(n) \
     s.vk.n = reinterpret_cast<PFN_##n>(s.vk.vkGetDeviceProcAddr(s.init.device, #n)); \
-    if (!s.vk.n) { logf("Funktion fehlt: " #n); return false; }
+    if (!s.vk.n) { logf("missing function: " #n); return false; }
     VK_FNS(LOAD)
 #undef LOAD
     EnsxBridge* b = nullptr;
     if (ensx_create(s.init.instance, s.init.physical, s.init.device, gipa, &b) != 0) {
-        logf("Bruecke: %s", ensx_last_error());
+        logf("bridge: %s", ensx_last_error());
         return false;
     }
     if (ensx_create_fence(b, &s.toD3d) != 0) {
-        logf("Fence: %s", ensx_last_error());
+        logf("fence: %s", ensx_last_error());
         ensx_destroy(b);
         return false;
     }
@@ -417,7 +417,7 @@ bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
         VkMemoryRequirements req{};
         s.vk.vkGetImageMemoryRequirements(dev, t.image, &req);
         const uint32_t type = ensx::memory_type(mem, req.memoryTypeBits);
-        if (type == UINT32_MAX) { logf("kein Grafikspeicher-Typ"); return false; }
+        if (type == UINT32_MAX) { logf("no graphics memory type"); return false; }
         VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, t.image, VK_NULL_HANDLE};
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &dedicated, req.size, type};
         vr = s.vk.vkAllocateMemory(dev, &alloc, nullptr, &t.memory);
@@ -426,13 +426,13 @@ bool make_images(Swap& sw, const VkSwapchainCreateInfoKHR& ci, uint32_t count) {
         if (vr != VK_SUCCESS) { logf("vkBindImageMemory -> %d", vr); return false; }
 
         if (ensx_create_image(s.bridge, sw.width, sw.height, sw.format, &t.shared) != 0) {
-            logf("geteilte Textur: %s", ensx_last_error());
+            logf("shared texture: %s", ensx_last_error());
             return false;
         }
         HRESULT hr = d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&t.allocator));
         if (SUCCEEDED(hr))
             hr = d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, t.allocator.Get(), nullptr, IID_PPV_ARGS(&t.list));
-        if (FAILED(hr)) { logf("D3D12-Befehlsliste 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+        if (FAILED(hr)) { logf("D3D12 command list 0x%08lx", static_cast<unsigned long>(hr)); return false; }
         t.list->Close();
     }
     return true;
@@ -493,7 +493,7 @@ void drop_presenter() {
     if (p->fg.use_count() > 1) logf("XeSS FG is still in use after 200 ms");
 }
 
-// DXGI-Swapchain anlegen oder an die neue Groesse anpassen. Mit XeFG ist es dessen Proxy.
+// Makes the DXGI swap-chain or fits it to the new size. With XeFG it is XeFG's proxy.
 bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
     State& s = S();
     auto* d3d = static_cast<ID3D12Device*>(ensx_d3d12_device(s.bridge));
@@ -524,7 +524,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
         if (!p->child) return false;
         ComPtr<IDXGIFactory5> factory;
         HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
-        if (FAILED(hr)) { logf("DXGI-Factory 0x%08lx", static_cast<unsigned long>(hr)); return false; }
+        if (FAILED(hr)) { logf("DXGI factory 0x%08lx", static_cast<unsigned long>(hr)); return false; }
         BOOL tearing = FALSE;
         if (FAILED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof tearing))) tearing = FALSE;
         p->flags = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
@@ -562,7 +562,7 @@ bool make_presenter(HWND hwnd, const Swap& sw, DXGI_FORMAT fmt, DXGI_COLOR_SPACE
     g_state = 2;
     set_current(s.presenter->fg);
     HRESULT hr = s.presenter->chain->SetColorSpace1(space);
-    if (FAILED(hr)) logf("Farbraum %d nicht gesetzt 0x%08lx", space, static_cast<unsigned long>(hr));
+    if (FAILED(hr)) logf("colour space %d not set: 0x%08lx", space, static_cast<unsigned long>(hr));
     return true;
 }
 
@@ -579,7 +579,7 @@ void leave_window() {
     g_state = s.fgFailed ? -1 : 0;
 }
 
-// ------------------------------------------------------------------ die Ersatzfunktionen
+// ------------------------------------------------------------------ the replacement functions
 
 PFN_vkCreateWin32SurfaceKHR n_createSurface;
 PFN_vkDestroySurfaceKHR n_destroySurface;
@@ -625,7 +625,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_submit(VkQueue queue, uint32_t n, const VkSubmi
     return n_submit(queue, n, infos, fence);
 }
 
-// Tiefe und Bewegungsvektoren des Spiels muessen sich kopieren lassen.
+// It must be possible to copy the game's depth and motion vectors.
 VKAPI_ATTR VkResult VKAPI_CALL h_createImage(VkDevice dev, const VkImageCreateInfo* ci,
                                              const VkAllocationCallbacks* a, VkImage* out) {
     const State& s = S();
@@ -713,7 +713,7 @@ const char* create_xess(const VkSwapchainCreateInfoKHR* ci, HWND hwnd, DXGI_FORM
     const uint64_t h = s.nextHandle++;
     logf("XeSS FG output: %ux%u, VkFormat %d, colour space %d, %u images, VSync %u",
          sw->width, sw->height, sw->format, ci->imageColorSpace, count, sw->interval);
-    if (s.init.swapchain) {  // vor den Views des Spiels: HUD-Trennung braucht die Bilder
+    if (s.init.swapchain) {  // before the game's views: the HUD separation needs the images
         uint64_t images[kMaxImages]{};
         for (uint32_t i = 0; i < count; ++i) images[i] = key(sw->slots[i].image);
         s.init.swapchain(sw->width, sw->height, sw->format, ci->imageColorSpace, images, count);
@@ -854,18 +854,18 @@ VKAPI_ATTR VkResult VKAPI_CALL h_acquire(VkDevice dev, VkSwapchainKHR sc, uint64
         if (Swap* sw = find(sc)) {
             if (sw->retired || !s.presenter) return VK_ERROR_OUT_OF_DATE_KHR;
             const uint32_t i = sw->next;
-            // nie endlos warten: nach 5 s gilt die Swapchain als unbrauchbar
+            // never wait without end: after 5 s the swap-chain counts as unusable
             const uint64_t ms = timeout == UINT64_MAX ? 5000 : std::min<uint64_t>((timeout + 999999) / 1000000, 5000);
             if (!wait_done(*s.presenter, sw->slots[i].done, static_cast<DWORD>(ms))) {
                 if (timeout == 0) return VK_NOT_READY;
                 if (timeout != UINT64_MAX) return VK_TIMEOUT;
-                logf("acquire: D3D12 ist nach 5 s nicht fertig");
+                logf("acquire: D3D12 is not done after 5 s");
                 return VK_ERROR_OUT_OF_DATE_KHR;
             }
             VkQueue q = s.init.acquireQueue;
             if (!q) q = s.lastPresentQueue;
             if (!q && !s.queues.empty()) q = s.queues.begin()->first;
-            if (!q) { logf("acquire: keine Queue bekannt"); return VK_ERROR_OUT_OF_DATE_KHR; }
+            if (!q) { logf("acquire: no queue known"); return VK_ERROR_OUT_OF_DATE_KHR; }
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.signalSemaphoreCount = semaphore ? 1 : 0;
             si.pSignalSemaphores = &semaphore;
@@ -919,7 +919,7 @@ void copy_image(VkCommandBuffer cmd, VkImage from, VkImage to, uint32_t width, u
                           1, &region);
 }
 
-// Geteilte Texturen und Puffer passend zu den Texturen des Spiels.
+// Shared textures and buffers to fit the game's textures.
 bool make_data(Slot& t, const EnsxFrame& f) {
     State& s = S();
     const VkDevice dev = s.init.device;
@@ -931,7 +931,7 @@ bool make_data(Slot& t, const EnsxFrame& f) {
     free_data(t);
     if (ensx_create_image(s.bridge, f.depthWidth, f.depthHeight, VK_FORMAT_R32_SFLOAT, &t.depth) != 0 ||
         ensx_create_image(s.bridge, f.motionWidth, f.motionHeight, VK_FORMAT_R16G16_SFLOAT, &t.motion) != 0) {
-        logf("Tiefe/Bewegung: %s", ensx_last_error());
+        logf("depth/motion: %s", ensx_last_error());
         return false;
     }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -952,7 +952,7 @@ bool make_data(Slot& t, const EnsxFrame& f) {
     t.depthH = f.depthHeight;
     t.motionW = f.motionWidth;
     t.motionH = f.motionHeight;
-    logf("Tiefe %ux%u (VkFormat %d), Bewegung %ux%u (VkFormat %d), gerendert %ux%u", f.depthWidth, f.depthHeight,
+    logf("depth %ux%u (VkFormat %d), motion %ux%u (VkFormat %d), rendered %ux%u", f.depthWidth, f.depthHeight,
          f.depthFormat, f.motionWidth, f.motionHeight, f.motionFormat, f.renderWidth, f.renderHeight);
     return true;
 }
@@ -1014,28 +1014,28 @@ void record_data(VkCommandBuffer cmd, Slot& t, const EnsxFrame& f, uint32_t fami
     game(f.motion, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.motionLayout);
 }
 
-// Was von ens-fg kommt, pruefen und den Platz vorbereiten.
+// Checks what comes from ens-fg and prepares the slot.
 bool fetch_data(VkQueue queue, const Swap& sw, Slot& t, EnsxFrame& f) {
     State& s = S();
-    // frame() auch nach einem Kopierfehler rufen: ens-fg zaehlt daran seine Bilder
+    // Call frame() after a copy error too: ens-fg counts its frames by it
     if (!s.presenter->fg || !s.init.frame(queue, sw.width, sw.height, &f) || s.presented < s.dataRetryAt) return false;
     const bool depthOk = f.depthFormat == VK_FORMAT_D32_SFLOAT || f.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ||
                          f.depthFormat == VK_FORMAT_R32_SFLOAT;
     if (!depthOk || f.motionFormat != VK_FORMAT_R16G16_SFLOAT) {
         static int n = 0;
-        if (n++ < 4) logf("Format nicht unterstuetzt: Tiefe %d, Bewegung %d", f.depthFormat, f.motionFormat);
+        if (n++ < 4) logf("format not supported: depth %d, motion %d", f.depthFormat, f.motionFormat);
         return false;
     }
     if (!f.depth || !f.motion || !f.renderWidth || !f.renderHeight ||
         f.depthLayout == VK_IMAGE_LAYOUT_UNDEFINED || f.motionLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
         static int n = 0;
-        if (n++ < 4) logf("Tiefe/Bewegung ohne gueltigen Zustand: Layout %d / %d", f.depthLayout, f.motionLayout);
+        if (n++ < 4) logf("depth/motion without a valid state: layout %d / %d", f.depthLayout, f.motionLayout);
         return false;
     }
     if (f.renderWidth > f.depthWidth || f.renderHeight > f.depthHeight ||
         f.renderWidth > f.motionWidth || f.renderHeight > f.motionHeight) {
         static int n = 0;
-        if (n++ < 4) logf("Renderbereich %ux%u groesser als Tiefe %ux%u / Bewegung %ux%u", f.renderWidth, f.renderHeight,
+        if (n++ < 4) logf("rendered area %ux%u larger than depth %ux%u / motion %ux%u", f.renderWidth, f.renderHeight,
                           f.depthWidth, f.depthHeight, f.motionWidth, f.motionHeight);
         return false;
     }
@@ -1045,24 +1045,24 @@ bool fetch_data(VkQueue queue, const Swap& sw, Slot& t, EnsxFrame& f) {
         if (n++ < 10) logf("no memory for depth / motion: no generated frames, next try in 600 frames");
         return false;
     }
-    // Bild ohne HUD: nur wenn es zum Ausgabeformat passt. Jeden Wechsel ins Log, sonst fehlt es unbemerkt.
+    // Image without the HUD: only if it fits the output format. Every change goes to the log, or nobody notices.
     const bool unfit = f.hudless && (f.hudlessFormat != sw.format || f.hudlessLayout == VK_IMAGE_LAYOUT_UNDEFINED);
     const int hudState = !f.hudless ? 1 : unfit ? 2 : 0;
     static int lastHudState = 0, hudLines = 0;
     if (hudState != lastHudState && hudLines < 40) {
         ++hudLines;
         const auto frame = static_cast<unsigned long long>(s.presented);
-        if (hudState == 1) logf("Bild ohne HUD fehlt: ens-fg liefert keins (Bild %llu)", frame);
-        else if (hudState == 2) logf("Bild ohne HUD verworfen: VkFormat %d, Ausgabe %d, Layout %d (Bild %llu)",
+        if (hudState == 1) logf("no image without the HUD: ens-fg has none (frame %llu)", frame);
+        else if (hudState == 2) logf("image without the HUD not used: VkFormat %d, output %d, layout %d (frame %llu)",
                                      f.hudlessFormat, sw.format, f.hudlessLayout, frame);
-        else logf("Bild ohne HUD wieder da (Bild %llu)", frame);
+        else logf("image without the HUD is back (frame %llu)", frame);
     }
     lastHudState = hudState;
     if (unfit) f.hudless = VK_NULL_HANDLE;
     if (f.hudless && !t.hud.image &&
         ensx_create_image(s.bridge, sw.width, sw.height, sw.format, &t.hud) != 0) {
         static int n = 0;
-        if (n++ < 4) logf("HUD-lose Textur: %s", ensx_last_error());
+        if (n++ < 4) logf("texture without the HUD: %s", ensx_last_error());
         f.hudless = VK_NULL_HANDLE;
     }
     t.hudW = sw.width;
@@ -1141,10 +1141,10 @@ bool d3d_present(Presenter& p, Swap& sw, Slot& t, uint64_t vkValue, uint64_t don
         if (p.fg) p.fg->afterPresent(id);
         g_shown = p.fg ? static_cast<int>(p.fg->lastShown()) : 1;
     }
-    queue->Signal(p.done.Get(), doneValue);  // nach der Vulkan-Kopie, auf die die Queue wartet
+    queue->Signal(p.done.Get(), doneValue);  // after the Vulkan copy, which the queue waits for
     if (FAILED(hr)) {
         static int n = 0;
-        if (n++ < 8) logf("D3D12-Present 0x%08lx", static_cast<unsigned long>(hr));
+        if (n++ < 8) logf("D3D12 Present 0x%08lx", static_cast<unsigned long>(hr));
         return false;
     }
     return true;
@@ -1185,7 +1185,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             auto family = s.queues.find(queue);
             EnsxFrame frame{};
             bool data = result == VK_SUCCESS && fetch_data(queue, *sw, sw->slots[i], frame);
-            // nach fetch_data: ens-fg hat dort das Limit gesetzt. XeLL will dabei eine ruhende GPU.
+            // after fetch_data, where ens-fg set the limit. XeLL wants the GPU to be idle for this.
             const uint32_t limit = g_limit.load();
             if (result == VK_SUCCESS && s.presenter->fg && s.presenter->fg->limit() != limit) {
                 wait_presenter_idle();
@@ -1194,11 +1194,11 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             if (result == VK_SUCCESS &&
                 (family == s.queues.end() || !record_copy(*sw, sw->slots[i], family->second, data ? &frame : nullptr))) {
                 static int n = 0;
-                if (n++ < 4) logf("Kopie nicht moeglich (Queue %s)", family == s.queues.end() ? "unbekannt" : "bekannt");
+                if (n++ < 4) logf("copy not possible (queue %s)", family == s.queues.end() ? "unknown" : "known");
                 result = VK_ERROR_OUT_OF_DATE_KHR;
             }
 
-            // Die Semaphoren des Spiels werden in jedem Fall verbraucht.
+            // The game's semaphores are consumed in any case.
             VkFence presentFence = VK_NULL_HANDLE;
             for (auto* n = static_cast<const VkBaseInStructure*>(info->pNext); n; n = n->pNext)
                 if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
@@ -1228,7 +1228,7 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
             }
             if (fg) fg->submitEnd();
             if (vr != VK_SUCCESS) {
-                logf("vkQueueSubmit beim Present -> %d", vr);
+                logf("vkQueueSubmit at present -> %d", vr);
                 if (vr == VK_ERROR_DEVICE_LOST) vulkan_lost();
                 result = vr;
             } else if (result == VK_SUCCESS) {
@@ -1244,17 +1244,17 @@ VKAPI_ATTR VkResult VKAPI_CALL h_present(VkQueue queue, const VkPresentInfoKHR* 
                 else
                     s.fgErrors = 0;
                 if (result == VK_SUCCESS && (++s.presented == 1 || s.presented == 600))
-                    logf("%llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
+                    logf("%llu frames shown through D3D12", static_cast<unsigned long long>(s.presented));
             }
             if (info->pResults) info->pResults[0] = result;
             pace = fg;
         } else {
-            result = VK_NOT_READY;  // Marke: nicht unsere Swapchain
+            result = VK_NOT_READY;  // marks: not our swap-chain
         }
     }
     if (result == VK_NOT_READY) return n_present(queue, info);
     const auto wait = Clock::now();
-    if (pace) pace->pace();  // XeLL wartet hier, ohne die Sperre zu halten
+    if (pace) pace->pace();  // XeLL waits here, without holding the lock
     const auto end = Clock::now();
     g_waitUs = us(end - wait);
     g_presentUs = us(end - begin);
@@ -1306,7 +1306,7 @@ VKAPI_ATTR void VKAPI_CALL h_destroyDevice(VkDevice dev, const VkAllocationCallb
                 }
                 s.bridge = nullptr;
             }
-            logf("Geraet wird beendet, %llu Bilder ueber D3D12 ausgegeben", static_cast<unsigned long long>(s.presented));
+            logf("device ends, %llu frames shown through D3D12", static_cast<unsigned long long>(s.presented));
             s.ready = false;
             s.queues.clear();
             s.lastPresentQueue = VK_NULL_HANDLE;

@@ -1,4 +1,4 @@
-// Vulkan <-> D3D12: D3D12 legt Ressourcen und Fences an, Vulkan importiert sie.
+// Vulkan <-> D3D12: D3D12 creates resources and fences, Vulkan imports them.
 #include "common.h"
 
 #include <windows.h>
@@ -49,7 +49,7 @@ const char* ensx_last_error(void) { return g_error; }
 
 int ensx_create(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
                 PFN_vkGetInstanceProcAddr gipa, EnsxBridge** out) {
-    if (!instance || !physical || !device || !gipa || !out) return fail("Parameter fehlt", 0);
+    if (!instance || !physical || !device || !gipa || !out) return fail("missing parameter", 0);
     *out = nullptr;
     auto* b = new EnsxBridge{};
     b->physical = physical;
@@ -59,20 +59,20 @@ int ensx_create(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
 
 #define LOAD_I(n) \
     b->n = reinterpret_cast<PFN_##n>(gipa(instance, #n)); \
-    if (!b->n) return abort("fehlt: " #n, 0);
+    if (!b->n) return abort("missing: " #n, 0);
     INSTANCE_FNS(LOAD_I)
 #undef LOAD_I
 #define LOAD_D(n) \
     b->n = reinterpret_cast<PFN_##n>(b->vkGetDeviceProcAddr(device, #n)); \
-    if (!b->n) return abort("fehlt: " #n, 0);
+    if (!b->n) return abort("missing: " #n, 0);
     DEVICE_FNS(LOAD_D)
 #undef LOAD_D
 
-    // Derselbe Adapter wie Vulkan, per LUID.
+    // The same adapter as Vulkan's, by LUID.
     VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
     b->vkGetPhysicalDeviceProperties2(physical, &props);
-    if (!id.deviceLUIDValid) return abort("deviceLUID ungueltig", 0);
+    if (!id.deviceLUIDValid) return abort("deviceLUID not valid", 0);
     LUID luid{};
     static_assert(sizeof(luid) == VK_LUID_SIZE);
     std::memcpy(&luid, id.deviceLUID, sizeof luid);
@@ -110,16 +110,16 @@ void ensx_destroy_image(EnsxBridge* b, EnsxImage* img) {
 
 int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat format,
                       EnsxImage* out) {
-    if (!b || !out || !width || !height) return fail("Parameter fehlt", 0);
+    if (!b || !out || !width || !height) return fail("missing parameter", 0);
     *out = EnsxImage{};
     const DXGI_FORMAT dxgi = ensx::to_dxgi(format);
-    if (dxgi == DXGI_FORMAT_UNKNOWN) return fail("VkFormat nicht unterstuetzt", format);
+    if (dxgi == DXGI_FORMAT_UNKNOWN) return fail("VkFormat not supported", format);
 
     constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
-    // Kann der Treiber dieses Format ueberhaupt importieren?
+    // Can the driver import this format at all?
     VkPhysicalDeviceExternalImageFormatInfo ext{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, handleType};
     VkPhysicalDeviceImageFormatInfo2 info{
@@ -130,7 +130,7 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
     VkResult vr = b->vkGetPhysicalDeviceImageFormatProperties2(b->physical, &info, &fmtProps);
     if (vr != VK_SUCCESS || !(extProps.externalMemoryProperties.externalMemoryFeatures &
                               VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
-        return fail("Format nicht importierbar", vr);
+        return fail("format cannot be imported", vr);
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -149,9 +149,9 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
     if (FAILED(hr)) return fail("CreateCommittedResource", hr);
     HANDLE handle = nullptr;
     hr = b->d3d->CreateSharedHandle(res.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
-    if (FAILED(hr)) return fail("CreateSharedHandle(Textur)", hr);
+    if (FAILED(hr)) return fail("CreateSharedHandle(texture)", hr);
 
-    // Ab hier: bei Fehler Handle schliessen und Vulkan-Objekte freigeben.
+    // From here on: after an error close the handle and free the Vulkan objects.
     auto abort = [&](const char* what, long code) {
         CloseHandle(handle);
         ensx_destroy_image(b, out);
@@ -181,7 +181,7 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
     VkPhysicalDeviceMemoryProperties mem{};
     b->vkGetPhysicalDeviceMemoryProperties(b->physical, &mem);
     const uint32_t type = ensx::memory_type(mem, req.memoryTypeBits & hp.memoryTypeBits);
-    if (type == UINT32_MAX) return abort("kein passender Speichertyp", 0);
+    if (type == UINT32_MAX) return abort("no suitable memory type", 0);
 
     VkMemoryDedicatedAllocateInfo dedicated{
         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, out->image, VK_NULL_HANDLE};
@@ -189,11 +189,11 @@ int ensx_create_image(EnsxBridge* b, uint32_t width, uint32_t height, VkFormat f
         VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dedicated, handleType, handle, nullptr};
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &importInfo, req.size, type};
     vr = b->vkAllocateMemory(b->device, &alloc, nullptr, &out->memory);
-    if (vr != VK_SUCCESS) return abort("vkAllocateMemory(Import)", vr);
+    if (vr != VK_SUCCESS) return abort("vkAllocateMemory(import)", vr);
     vr = b->vkBindImageMemory(b->device, out->image, out->memory, 0);
     if (vr != VK_SUCCESS) return abort("vkBindImageMemory", vr);
 
-    CloseHandle(handle);  // der Import uebernimmt das NT-Handle nicht
+    CloseHandle(handle);  // the import does not take over the NT handle
     out->d3d12 = res.Detach();
     return 0;
 }
@@ -206,14 +206,14 @@ void ensx_destroy_fence(EnsxBridge* b, EnsxFence* f) {
 }
 
 int ensx_create_fence(EnsxBridge* b, EnsxFence* out) {
-    if (!b || !out) return fail("Parameter fehlt", 0);
+    if (!b || !out) return fail("missing parameter", 0);
     *out = EnsxFence{};
     ComPtr<ID3D12Fence> fence;
     HRESULT hr = b->d3d->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence));
     if (FAILED(hr)) return fail("CreateFence", hr);
     HANDLE handle = nullptr;
     hr = b->d3d->CreateSharedHandle(fence.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
-    if (FAILED(hr)) return fail("CreateSharedHandle(Fence)", hr);
+    if (FAILED(hr)) return fail("CreateSharedHandle(fence)", hr);
 
     VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr,
                                        VK_SEMAPHORE_TYPE_TIMELINE, 0};
@@ -230,7 +230,7 @@ int ensx_create_fence(EnsxBridge* b, EnsxFence* out) {
     CloseHandle(handle);
     if (vr != VK_SUCCESS) {
         ensx_destroy_fence(b, out);
-        return fail("Semaphore-Import", vr);
+        return fail("semaphore import", vr);
     }
     out->d3d12 = fence.Detach();
     return 0;

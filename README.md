@@ -35,15 +35,18 @@ To uninstall, delete `Mods\EnshroudedFrameGen` and `vulkan-1.dll`.
 | DLSS FG 2x | GeForce RTX 40 series or newer; RTX 20 / 30 series with the experimental unlocker |
 | DLSS FG 3x–6x | GeForce RTX 50 series; RTX 20 / 30 / 40 series with the experimental unlocker |
 | FSR FG 2x | a graphics card with a Vulkan driver (AMD / Intel untested) |
-| XeSS FG 2x | a graphics card with Direct3D 12 (Arc: up to 4x; untested) |
-| XeSS FG 3x–6x | a GeForce RTX card with the experimental XeSS FG unlocker |
+| XeSS FG 2x | a graphics card with Direct3D 12 |
+| XeSS FG 3x–4x | Intel Arc |
+| XeSS FG 3x–6x on NVIDIA | a GeForce RTX card with the experimental XeSS FG unlocker |
 | DLSS Preset | any GeForce RTX card with DLSS or DLAA selected in the game |
 
-The unlocker is the switch *DLSS FG Unlocker (Experimental)* in the graphics menu. It is only shown
-on RTX 20 / 30 / 40, is off by default and works without a restart.
+The unlockers are switches in the graphics menu, off by default, and work without a restart:
+*DLSS FG Unlocker (Experimental)* is only shown on RTX 20 / 30 / 40, *XeSS FG Unlocker
+(Experimental)* on any GeForce RTX card while XeSS FG is selected.
 
-Developed and tested on a GeForce RTX 5080. The unlocker was tested
-on an RTX 3060 Ti at 2x - 6x; RTX 20 and RTX 40 are untested. Supports Enshrouded Steam builds 27234833 and
+Developed and tested on a GeForce RTX 5080, with all three frame generations. The DLSS FG Unlocker
+was tested on an RTX 3060 Ti at 2x - 6x; RTX 20 and RTX 40 are untested. XeSS FG was developed by
+Krizzel87 on an Intel Arc 140V. AMD cards are untested. Supports Enshrouded Steam builds 27234833 and
 25988036. If something the mod needs fails to start, it turns itself off and the game runs as
 without it. On other game builds, any hook whose code signature is no longer found disables
 only its own feature.
@@ -73,8 +76,8 @@ child window of its own. Switching between the three asks the game to re-create 
 the new one is made by whoever is selected.
 
 The HUD stays sharp in generated frames with HDR on and off. With HDR on, the mod rebuilds a
-HUD-less frame by replaying the game's final composite with an empty UI, and hands both
-backends that frame plus the UI. With HDR off, the game draws its UI straight onto the
+HUD-less frame by replaying the game's final composite with an empty UI, and hands the
+selected frame generation that frame plus the UI. With HDR off, the game draws its UI straight onto the
 swap-chain image. The mod copies that image before the first render pass that draws onto it
 each frame, so the copy holds the finished scene without the HUD. Switching HDR in the game
 re-creates the swap chain, and the mod picks the matching path from its colour space.
@@ -88,8 +91,12 @@ the game keeps running.
 |---|---|
 | `src/lib.rs` | entry point: loader proxying, caller routing, settings (`ens-fg.ini`), Streamline start-up, crash guard, `ens_fg_selftest` export |
 | `src/exports.rs` | forwarders for the other 263 exports of System32's `vulkan-1.dll` (generated from its export table) |
-| `src/fg.rs` | frame generation core: present / acquire / swap-chain wrappers, Reflex + PCL markers, DLSS FG tags and constants, backend switching, VSync policy |
+| `src/fg.rs` | frame generation core: what happens each frame, shared by all three |
+| `src/fg/swapchain.rs` | present / acquire / swap-chain wrappers, switching between the three |
+| `src/fg/selection.rs` | what is selected in the menu, hotkeys, VSync policy |
+| `src/fg/dlssg.rs` | DLSS FG: options, tags and constants for Streamline, Reflex + PCL markers |
 | `src/fg/fsr.rs` | FSR FG: FidelityFX loader, extra queues at device creation, FidelityFX swap chain + frame generation context, per-frame dispatch |
+| `src/fg/xefg.rs` | XeSS FG: loads the bridge, hands it each frame's inputs |
 | `src/fg/gpu.rs` | small Vulkan helper layer (images, pipelines, descriptors, command ring) |
 | `src/fg/hud.rs` | HDR: HUD-less colour + UI inputs by replaying the game's composite pass |
 | `src/fg/realsc.rs` | book-keeping of the real swap-chains Streamline and FidelityFX create |
@@ -100,9 +107,8 @@ the game keeps running.
 | `src/dlss.rs` | DLSS Preset row, NGX preset hints, instant re-create, NGX search path for the mod folder |
 | `src/gpu.rs` | GeForce generation of the installed cards and of the one the game uses |
 | `src/mfg.rs` | MFG-Unlocker companion for RTX 20 / 30 / 40: checks, loading, multiplier limits, runtime check |
-| `src/xefg.rs` | XeSS FG: loads the bridge, hands it each frame's inputs |
 | `src/xess_unlock.rs` | MFG-Unlocker for XeSS FG 3x–6x: loading in the background, checks, menu switch |
-| `xefg-bridge/` | XeSS FG output in C++: shared images, Direct3D 12 swap chain, Intel's XeSS FG and XeLL. `test/present_test.cpp` runs it without the game |
+| `xefg-bridge/` | XeSS FG output in C++: shared images, Direct3D 12 swap chain, Intel's XeSS FG and XeLL. `test/` holds the programs that run it without the game |
 | `src/patch.rs` | call-site redirection, game build detection, signature search |
 | `src/layout.rs` | per game build: code addresses, byte signatures and offsets |
 | `shaders/` | `mv_convert.comp`, `overlay_blend.comp`, `ui_mark.comp`, `ui_put.comp` and their compiled `.spv` (embedded at build time) |
@@ -113,6 +119,7 @@ the game keeps running.
 | `tools/fetch-third-party.ps1` | downloads and verifies NVIDIA / AMD / Intel / MFG-Unlocker, then prepares the pinned integration companion |
 | `tools/prepare-mfg-unlocker.ps1` | applies the pinned three-byte overlay disable to the official MFG-Unlocker DLL and verifies the derivative |
 | `tools/build-bridge.ps1` | builds `ensxefg_bridge.dll` into `target\xefg-bridge` |
+| `tools/offscreen-test.ps1` | runs the whole mod with all three frame generations in windows off the screen, without the game (needs a GeForce RTX card) |
 | `tools/selftest.ps1` | loads the built DLL outside the game and runs its self-test (needs a Vulkan driver) |
 | `package.ps1` | fetch, build, verify, and write `dist/EnshroudedFrameGen-<version>.zip` |
 
@@ -136,6 +143,13 @@ To release: bump `version` in `Cargo.toml`, add a `## [x.y.z]` section to
 [`docs/nexus/changelog.txt`](docs/nexus/changelog.txt), commit, then push a tag `vx.y.z`. GitHub Actions
 builds the zips, publishes a GitHub Release (its notes are the changelog sections since the previous
 tag) and uploads the zip to Nexus Mods. The build fails when one of the sections is missing.
+
+## Credits
+
+- [Krizzel87](https://github.com/Krizzel87): XeSS Frame Generation (`xefg-bridge/`)
+- [Miuzarte](https://github.com/Miuzarte): MFG-Unlocker integration and RTX 30 testing
+- [itasli](https://github.com/itasli): fix of the random start-up crash on RTX 20 / 30 / 40 (1.2.5)
+- [dashdogy](https://github.com/dashdogy/MFG-Unlocker): MFG-Unlocker
 
 ## Third-party components
 

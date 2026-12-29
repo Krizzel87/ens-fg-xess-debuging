@@ -88,11 +88,11 @@ static Image g_depth, g_motion, g_hudless, g_box;
 static uint32_t g_w, g_h;
 static VkFormat g_format;
 static uint32_t g_frames;
-static unsigned long long g_in, g_out;  // last "Stand:" line of the bridge
+static unsigned long long g_in, g_out;  // last "status:" line of the bridge
 
 static void bridge_log(const char* s) {
     std::printf("    bridge: %s\n", s);
-    std::sscanf(s, "Stand: %llu Bilder vom Spiel, %llu ausgegeben", &g_in, &g_out);
+    std::sscanf(s, "status: %llu frames from the game, %llu shown", &g_in, &g_out);
 }
 /// Memory of this process in MB: on the graphics card, in RAM.
 static void print_memory(const char* when) {
